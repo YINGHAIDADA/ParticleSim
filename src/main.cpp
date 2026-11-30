@@ -152,6 +152,7 @@ public:
                 m_Simulation->height(),
                 *m_Simulation,
                 m_Fps,
+                m_Zoom,
                 m_Tool,
                 m_Form,
                 m_Style
@@ -241,21 +242,23 @@ private:
         const WindowSpan window = windowSpan();
         const int texW = std::max(m_Simulation->width(), 1);
         const int texH = std::max(m_Simulation->height(), 1);
-        const float hud = float(hudWidth());
-        const float bar = float(toolbarHeight());
-        const float zoom = std::max(m_Zoom, 0.05f);
-        const float canvasW = std::max(float(texW) - hud, 1.f);
-        const float canvasH = std::max(float(texH) - bar, 1.f);
+        const int hud = hudWidth();
+        const int bar = toolbarHeight();
+        const int canvasW = std::max(texW - hud, 1);
+        const int canvasH = std::max(texH - bar, 1);
+        const CanvasGrid grid = canvasGrid(m_CamX, m_CamY, m_Zoom, canvasW, canvasH);
         ScreenPoint point;
         point.screenU = x / float(window.width);
         point.screenV = y / float(window.height);
-        const float texX = point.screenU * float(texW);
-        const float texY = point.screenV * float(texH);
-        point.localX = (texX - hud) / canvasW;
-        const float localY = (texY - bar) / canvasH;
-        point.worldX = m_CamX + (point.localX - 0.5f) * canvasW / zoom;
-        point.worldY = m_CamY + (localY - 0.5f) * canvasH / zoom;
-        point.onCanvas = texX >= hud && texY >= bar && texX < float(texW) && texY < float(texH);
+        const int texX = std::clamp(int(std::floor(point.screenU * float(texW))), 0, texW - 1);
+        const int texY = std::clamp(int(std::floor(point.screenV * float(texH))), 0, texH - 1);
+        point.onCanvas = texX >= hud && texY >= bar;
+        int worldX = 0;
+        int worldY = 0;
+        if (point.onCanvas) canvasToWorld(grid, texX - hud, texY - bar, worldX, worldY);
+        point.localX = float(texX - hud) / float(canvasW);
+        point.worldX = float(worldX);
+        point.worldY = float(worldY);
         return point;
     }
 
@@ -263,17 +266,16 @@ private:
         const WindowSpan window = windowSpan();
         const int texW = std::max(m_Simulation->width(), 1);
         const int texH = std::max(m_Simulation->height(), 1);
-        const float hud = float(hudWidth());
-        const float bar = float(toolbarHeight());
-        const float zoom = std::max(m_Zoom, 0.05f);
-        const float canvasW = std::max(float(texW) - hud, 1.f);
-        const float canvasH = std::max(float(texH) - bar, 1.f);
-        const float texX = x / float(window.width) * float(texW);
-        const float texY = y / float(window.height) * float(texH);
-        const float localX = (texX - hud) / canvasW;
-        const float localY = (texY - bar) / canvasH;
-        m_CamX = worldX - (localX - 0.5f) * canvasW / zoom;
-        m_CamY = worldY - (localY - 0.5f) * canvasH / zoom;
+        const int hud = hudWidth();
+        const int bar = toolbarHeight();
+        const int canvasW = std::max(texW - hud, 1);
+        const int canvasH = std::max(texH - bar, 1);
+        const CanvasGrid grid = canvasGrid(m_CamX, m_CamY, m_Zoom, canvasW, canvasH);
+        const int texX = std::clamp(int(std::floor(x / float(window.width) * float(texW))), 0, texW - 1);
+        const int texY = std::clamp(int(std::floor(y / float(window.height) * float(texH))), 0, texH - 1);
+        const int cx = std::clamp(texX - hud, 0, canvasW - 1);
+        const int cy = std::clamp(texY - bar, 0, canvasH - 1);
+        cameraForCell(grid, cx, cy, int(std::floor(worldX)), int(std::floor(worldY)), m_CamX, m_CamY);
     }
 
     void hudPixel(float x, float y, int& tx, int& ty) const {
@@ -377,13 +379,15 @@ private:
         if (!force) return;
 
         char title[160];
+        char zoomText[8];
+        formatZoom(m_Zoom, zoomText, int(sizeof(zoomText)));
         switch (m_Tool) {
         case CanvasTool::Hand:
             std::snprintf(
                 title,
                 sizeof(title),
-                "ParticleSim | hand | zoom %.2f | %.0f fps%s",
-                m_Zoom,
+                "ParticleSim | hand | %s | %.0f fps%s",
+                zoomText,
                 m_Fps,
                 m_Simulation->running() ? "" : " | paused"
             );
@@ -486,8 +490,7 @@ private:
                 if (m_Tool == CanvasTool::Hand) {
                     const ScreenPoint before = mapPointer(m_PointerX, m_PointerY);
                     if (!before.onCanvas) break;
-                    const float factor = event.wheel.y > 0.f ? 1.12f : 1.f / 1.12f;
-                    m_Zoom = std::clamp(m_Zoom * factor, 0.2f, 16.f);
+                    m_Zoom = stepZoom(m_Zoom, event.wheel.y > 0.f ? 1 : -1);
                     lookAt(m_PointerX, m_PointerY, before.worldX, before.worldY);
                     refreshTitle(0.f, true);
                     break;

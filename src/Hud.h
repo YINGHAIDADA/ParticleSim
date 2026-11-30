@@ -11,6 +11,23 @@ enum class ToolbarHit : uint8_t { Brush, Hand, Shape, Rect, Circle, Solid, Strok
 
 int hudWidth();
 int toolbarHeight();
+
+struct CanvasGrid {
+    int pixelsPerCell = 1;
+    int cellsPerPixel = 1;
+    int camCellX = 0;
+    int camCellY = 0;
+    int canvasW = 1;
+    int canvasH = 1;
+};
+
+CanvasGrid canvasGrid(float centerX, float centerY, float zoom, int canvasW, int canvasH);
+float snapZoom(float zoom);
+float stepZoom(float zoom, int direction);
+float fitZoom(float zoom);
+bool canvasToWorld(const CanvasGrid& grid, int cx, int cy, int& worldX, int& worldY);
+void cameraForCell(const CanvasGrid& grid, int cx, int cy, int worldX, int worldY, float& centerX, float& centerY);
+void formatZoom(float zoom, char* text, int size);
 std::optional<Material> hudMaterialAt(int x, int y);
 std::optional<ToolbarHit> toolbarAt(int x, int y);
 bool shapeContains(int x, int y, int x0, int y0, int x1, int y1, ShapeForm form, ShapeStyle style, int stroke);
@@ -40,6 +57,7 @@ void drawHud(
     int height,
     const ParticleSimulator& simulation,
     float fps,
+    float zoom,
     CanvasTool tool,
     ShapeForm form,
     ShapeStyle style

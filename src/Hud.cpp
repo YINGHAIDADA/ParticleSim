@@ -74,7 +74,10 @@ constexpr uint8_t kGlyphs[][7] = {
     {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}, // Z
 };
 
+constexpr uint8_t kSlash[7] = {0x01, 0x02, 0x04, 0x04, 0x08, 0x08, 0x10};
+
 const uint8_t* glyphRows(char letter) {
+    if (letter == '/') return kSlash;
     if (letter >= 'a' && letter <= 'z') letter = static_cast<char>(letter - 32);
     if (letter >= '0' && letter <= '9') return kGlyphs[letter - '0'];
     if (letter >= 'A' && letter <= 'Z') return kGlyphs[10 + letter - 'A'];
@@ -130,6 +133,105 @@ const uint8_t* hudGlyphRows(char letter) { return glyphRows(letter); }
 int hudWidth() { return kPanelWidth; }
 
 int toolbarHeight() { return kToolbarHeight; }
+
+float snapZoom(float zoom);
+
+namespace {
+
+constexpr float kZoomSteps[] = {
+    1.f / 5.f,
+    1.f / 4.f,
+    1.f / 3.f,
+    1.f / 2.f,
+    1.f,
+    2.f,
+    3.f,
+    4.f,
+    6.f,
+    8.f,
+    12.f,
+    16.f,
+};
+
+int divFloor(int n, int d) {
+    int q = n / d;
+    const int r = n % d;
+    if (r != 0 && n < 0) --q;
+    return q;
+}
+
+void decodeZoom(float zoom, int& pixelsPerCell, int& cellsPerPixel) {
+    const float snapped = snapZoom(zoom);
+    if (snapped >= 1.f) {
+        pixelsPerCell = std::max(1, int(std::lround(snapped)));
+        cellsPerPixel = 1;
+        return;
+    }
+    pixelsPerCell = 1;
+    cellsPerPixel = std::max(1, int(std::lround(1.f / snapped)));
+}
+
+}  // namespace
+
+float snapZoom(float zoom) {
+    float best = kZoomSteps[0];
+    float bestDist = std::fabs(zoom - best);
+    for (float step : kZoomSteps) {
+        const float dist = std::fabs(zoom - step);
+        if (dist < bestDist) {
+            best = step;
+            bestDist = dist;
+        }
+    }
+    return best;
+}
+
+float stepZoom(float zoom, int direction) {
+    int index = 0;
+    for (int i = 0; i < int(std::size(kZoomSteps)); ++i) {
+        if (kZoomSteps[i] <= zoom + 0.001f) index = i;
+    }
+    index = std::clamp(index + direction, 0, int(std::size(kZoomSteps)) - 1);
+    return kZoomSteps[index];
+}
+
+float fitZoom(float zoom) {
+    float best = kZoomSteps[0];
+    for (float step : kZoomSteps) {
+        if (step <= zoom + 0.001f) best = step;
+    }
+    return best;
+}
+
+CanvasGrid canvasGrid(float centerX, float centerY, float zoom, int canvasW, int canvasH) {
+    CanvasGrid grid;
+    decodeZoom(zoom, grid.pixelsPerCell, grid.cellsPerPixel);
+    grid.camCellX = int(std::floor(centerX));
+    grid.camCellY = int(std::floor(centerY));
+    grid.canvasW = std::max(canvasW, 1);
+    grid.canvasH = std::max(canvasH, 1);
+    return grid;
+}
+
+bool canvasToWorld(const CanvasGrid& grid, int cx, int cy, int& worldX, int& worldY) {
+    if (cx < 0 || cy < 0 || cx >= grid.canvasW || cy >= grid.canvasH) return false;
+    worldX = grid.camCellX + divFloor(cx - grid.canvasW / 2, grid.pixelsPerCell) * grid.cellsPerPixel;
+    worldY = grid.camCellY + divFloor(cy - grid.canvasH / 2, grid.pixelsPerCell) * grid.cellsPerPixel;
+    return true;
+}
+
+void cameraForCell(const CanvasGrid& grid, int cx, int cy, int worldX, int worldY, float& centerX, float& centerY) {
+    const int centerCx = grid.canvasW / 2;
+    const int centerCy = grid.canvasH / 2;
+    centerX = float(worldX - divFloor(cx - centerCx, grid.pixelsPerCell) * grid.cellsPerPixel);
+    centerY = float(worldY - divFloor(cy - centerCy, grid.pixelsPerCell) * grid.cellsPerPixel);
+}
+
+void formatZoom(float zoom, char* text, int size) {
+    const CanvasGrid grid = canvasGrid(0.f, 0.f, zoom, 1, 1);
+    if (grid.cellsPerPixel > 1) std::snprintf(text, size_t(std::max(size, 0)), "1/%d", grid.cellsPerPixel);
+    else std::snprintf(text, size_t(std::max(size, 0)), "%dX", grid.pixelsPerCell);
+}
 
 namespace {
 
@@ -299,18 +401,22 @@ void drawShapePreview(
 ) {
     const int hud = hudWidth();
     const int bar = toolbarHeight();
-    const float canvasW = float(std::max(width - hud, 1));
-    const float canvasH = float(std::max(height - bar, 1));
-    const float viewW = canvasW / std::max(zoom, 0.05f);
-    const float viewH = canvasH / std::max(zoom, 0.05f);
+    const int canvasWi = std::max(width - hud, 1);
+    const int canvasHi = std::max(height - bar, 1);
+    const CanvasGrid grid = canvasGrid(centerX, centerY, zoom, canvasWi, canvasHi);
     constexpr int kMix = 150;
     for (int py = bar; py < height; ++py) {
         for (int px = hud; px < width; ++px) {
-            const float localX = (float(px - hud) + 0.5f) / canvasW;
-            const float localY = (float(py - bar) + 0.5f) / canvasH;
-            const int wx = int(std::floor(double(centerX) + (double(localX) - 0.5) * double(viewW)));
-            const int wy = int(std::floor(double(centerY) + (double(localY) - 0.5) * double(viewH)));
-            if (!shapeContains(wx, wy, x0, y0, x1, y1, form, style, stroke)) continue;
+            int wx = 0;
+            int wy = 0;
+            if (!canvasToWorld(grid, px - hud, py - bar, wx, wy)) continue;
+            bool hit = false;
+            for (int oy = 0; oy < grid.cellsPerPixel && !hit; ++oy) {
+                for (int ox = 0; ox < grid.cellsPerPixel && !hit; ++ox) {
+                    hit = shapeContains(wx + ox, wy + oy, x0, y0, x1, y1, form, style, stroke);
+                }
+            }
+            if (!hit) continue;
             uint8_t* pixel = pixels + (static_cast<size_t>(py) * static_cast<size_t>(width) + static_cast<size_t>(px)) * 4;
             pixel[0] = uint8_t((int(pixel[0]) * (255 - kMix) + int(red) * kMix) / 255);
             pixel[1] = uint8_t((int(pixel[1]) * (255 - kMix) + int(green) * kMix) / 255);
@@ -326,6 +432,7 @@ void drawHud(
     int height,
     const ParticleSimulator& simulation,
     float fps,
+    float zoom,
     CanvasTool tool,
     ShapeForm form,
     ShapeStyle style
@@ -348,6 +455,12 @@ void drawHud(
         const int textW = chars * 6 - 1;
         drawText(pixels, width, height, button.x + std::max((button.w - textW) / 2, 2), button.y + 5, button.label);
     }
+
+    char zoomText[8];
+    formatZoom(zoom, zoomText, int(sizeof(zoomText)));
+    const int zoomChars = int(std::strlen(zoomText));
+    const int zoomW = std::max(zoomChars * 6 - 1, 0);
+    drawText(pixels, width, height, width - zoomW - 8, kButtonY + 5, zoomText);
 
     for (int i = 0; i < static_cast<int>(std::size(kPalette)); ++i) {
         const int y = kListTop + i * kRowHeight;

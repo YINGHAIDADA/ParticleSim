@@ -277,7 +277,7 @@ void ParticleSimulator::materialRgb(Material material, uint8_t& r, uint8_t& g, u
 void ParticleSimulator::setView(float centerX, float centerY, float zoom) {
     m_viewX = centerX;
     m_viewY = centerY;
-    m_viewZoom = std::clamp(zoom, 0.2f, 16.f);
+    m_viewZoom = snapZoom(zoom);
 }
 
 void ParticleSimulator::clear() {
@@ -399,11 +399,7 @@ void ParticleSimulator::seed() {
     const float canvasH = float(std::max(m_height - toolbarHeight(), 1));
     m_viewX = (m_stageLeft + m_stageRight) * 0.5f;
     m_viewY = (m_stageTop + m_stageBottom) * 0.5f;
-    m_viewZoom = std::clamp(
-        std::min(canvasW / (worldW * 1.45f), canvasH / (worldH * 1.45f)),
-        0.2f,
-        8.f
-    );
+    m_viewZoom = fitZoom(std::min(canvasW / (worldW * 1.45f), canvasH / (worldH * 1.45f)));
     publish();
 }
 
@@ -452,19 +448,19 @@ void ParticleSimulator::playIntro() {
 
 void ParticleSimulator::step() {
     ++m_frame;
-    const float zoom = std::max(m_viewZoom, 0.05f);
-    const float canvasW = float(std::max(m_width - hudWidth(), 1));
-    const float canvasH = float(std::max(m_height - toolbarHeight(), 1));
-    const float halfW = canvasW / zoom * 0.5f;
-    const float halfH = canvasH / zoom * 0.5f;
-    const ChunkKey lo = chunkKey(
-        int(std::floor(double(m_viewX - halfW))),
-        int(std::floor(double(m_viewY - halfH)))
-    );
-    const ChunkKey hi = chunkKey(
-        int(std::floor(double(m_viewX + halfW))),
-        int(std::floor(double(m_viewY + halfH)))
-    );
+    const int canvasWi = std::max(m_width - hudWidth(), 1);
+    const int canvasHi = std::max(m_height - toolbarHeight(), 1);
+    const CanvasGrid grid = canvasGrid(m_viewX, m_viewY, m_viewZoom, canvasWi, canvasHi);
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    canvasToWorld(grid, 0, 0, left, top);
+    canvasToWorld(grid, canvasWi - 1, canvasHi - 1, right, bottom);
+    right += grid.cellsPerPixel - 1;
+    bottom += grid.cellsPerPixel - 1;
+    const ChunkKey lo = chunkKey(std::min(left, right), std::min(top, bottom));
+    const ChunkKey hi = chunkKey(std::max(left, right), std::max(top, bottom));
     constexpr int kMargin = 2;
     const int minX = lo.x - kMargin;
     const int minY = lo.y - kMargin;
@@ -533,13 +529,11 @@ void ParticleSimulator::step() {
 }
 
 void ParticleSimulator::publish() {
-    const float zoom = std::max(m_viewZoom, 0.05f);
     const int hud = hudWidth();
     const int bar = toolbarHeight();
-    const float canvasW = float(std::max(m_width - hud, 1));
-    const float canvasH = float(std::max(m_height - bar, 1));
-    const float viewW = canvasW / zoom;
-    const float viewH = canvasH / zoom;
+    const int canvasWi = std::max(m_width - hud, 1);
+    const int canvasHi = std::max(m_height - bar, 1);
+    const CanvasGrid grid = canvasGrid(m_viewX, m_viewY, m_viewZoom, canvasWi, canvasHi);
     const Chunk* cached = nullptr;
     int cacheX = 0;
     int cacheY = 0;
@@ -549,19 +543,28 @@ void ParticleSimulator::publish() {
         for (int px = 0; px < m_width; ++px) {
             Cell cell{};
             if (px >= hud && py >= bar) {
-                const float localX = (float(px - hud) + 0.5f) / canvasW;
-                const float localY = (float(py - bar) + 0.5f) / canvasH;
-                const int wx = int(std::floor(double(m_viewX) + (double(localX) - 0.5) * double(viewW)));
-                const int wy = int(std::floor(double(m_viewY) + (double(localY) - 0.5) * double(viewH)));
-                const ChunkKey key = chunkKey(wx, wy);
-                if (!cacheValid || key.x != cacheX || key.y != cacheY) {
-                    cacheValid = true;
-                    cacheX = key.x;
-                    cacheY = key.y;
-                    const auto found = m_chunks.find(key);
-                    cached = found == m_chunks.end() ? nullptr : found->second.get();
+                int wx = 0;
+                int wy = 0;
+                if (canvasToWorld(grid, px - hud, py - bar, wx, wy)) {
+                    for (int oy = 0; oy < grid.cellsPerPixel && cell.id == Material::Empty; ++oy) {
+                        for (int ox = 0; ox < grid.cellsPerPixel && cell.id == Material::Empty; ++ox) {
+                            const int sx = wx + ox;
+                            const int sy = wy + oy;
+                            const ChunkKey key = chunkKey(sx, sy);
+                            if (!cacheValid || key.x != cacheX || key.y != cacheY) {
+                                cacheValid = true;
+                                cacheX = key.x;
+                                cacheY = key.y;
+                                const auto found = m_chunks.find(key);
+                                cached = found == m_chunks.end() ? nullptr : found->second.get();
+                            }
+                            if (cached != nullptr && inBounds(sx, sy)) {
+                                const Cell& sample = cached->cells[chunkLocal(sx, sy)];
+                                if (sample.id != Material::Empty && sample.id != Material::Count) cell = sample;
+                            }
+                        }
+                    }
                 }
-                if (cached != nullptr && inBounds(wx, wy)) cell = cached->cells[chunkLocal(wx, wy)];
             }
         if (cell.id == Material::Empty || cell.id == Material::Count) {
             out[0] = out[1] = out[2] = out[3] = 0;
