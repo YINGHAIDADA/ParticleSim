@@ -37,8 +37,9 @@ void main() {
     vec3 albedo = mix(vec3(0.1), scene.rgb, scene.a);
     if (!inChrome) {
         vec3 light = texture(uLight, vUV).rgb;
-        float heat = clamp(dot(light, vec3(0.6, 0.3, 0.1)) * 4.0, 0.0, 1.6);
-        albedo *= vec3(1.0) + heat * vec3(1.2, 0.38, 0.05);
+        float warm = clamp((light.r * 0.62 + light.g * 0.28 - light.b * 0.65) * 4.0, 0.0, 1.6);
+        float arc = clamp((light.b - light.r) * 4.2, 0.0, 1.6);
+        albedo *= vec3(1.0) + warm * vec3(1.2, 0.38, 0.05) + arc * vec3(0.20, 0.78, 1.35);
         albedo += texture(uBloom, vUV).rgb * 0.40;
     }
     outColor = vec4(albedo, 1.0);

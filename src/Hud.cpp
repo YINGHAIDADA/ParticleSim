@@ -31,7 +31,9 @@ constexpr Material kPalette[] = {
     Material::Oil,
     Material::Lava,
     Material::Stone,
+    Material::Metal,
     Material::Acid,
+    Material::Spark,
 };
 
 // 5x7 glyphs, bit 4 is the left pixel. Indexed as '0'-'9' then 'A'-'Z'.

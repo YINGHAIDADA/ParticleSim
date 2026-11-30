@@ -29,9 +29,12 @@ void main() {
         return;
     }
 
-    vec3 texColor = texture(uTex, uv).rgb;
+    vec4 texSample = texture(uTex, uv);
+    vec3 texColor = texSample.rgb;
     float brightness = dot(texColor, vec3(0.2126, 0.7152, 0.0722));
-    if (texColor.b < 0.22 && brightness > 0.30) {
+    bool warm = texColor.b < 0.22 && brightness > 0.30;
+    bool electric = texSample.a > 0.95 && texColor.b > 0.94 && texColor.g > 0.80 && (texColor.b - texColor.r) > 0.42;
+    if (warm || electric) {
         outColor = vec4(texColor, 1.0);
     }
 }

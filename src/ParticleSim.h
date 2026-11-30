@@ -23,6 +23,9 @@ enum class Material : uint8_t {
     Acid,
     Plant,
     Glass,
+    Metal,
+    Spark,
+    Gas,
     Count
 };
 
@@ -66,6 +69,8 @@ private:
         Material id = Material::Empty;
         uint8_t shade = 0;
         uint8_t life = 0;
+        uint8_t heat = 0;
+        uint8_t charge = 0;
         uint8_t updated = 0;
     };
 
@@ -94,8 +99,11 @@ private:
     void moveEmber(int x, int y);
     void moveSmoke(int x, int y);
     void moveSteam(int x, int y);
+    void moveSpark(int x, int y);
     void moveGas(int x, int y);
     void spawn(int x, int y, Material material, uint8_t life);
+    void energize(int x, int y, uint8_t charge);
+    void fuseSand(int cx, int cy);
     void moveCell(int x, int y, int nx, int ny);
     void explode(int cx, int cy);
     void radiate(int x, int y, int power, int reach);
@@ -138,6 +146,7 @@ private:
         bool dirty = false;
         bool restless = false;
         bool woken = false;
+        bool hasCharge = false;
     };
 
     ChunkKey chunkKey(int x, int y) const;
@@ -147,6 +156,7 @@ private:
     const Cell& peek(int x, int y) const;
     Cell& at(int x, int y);
     const Cell& at(int x, int y) const;
+    void stepElectricity(int minX, int minY, int maxX, int maxY);
     void wakeAround(ChunkKey key);
     bool hasSupport(ChunkKey key) const;
     void cullBelow(int maxChunkY);

@@ -44,6 +44,8 @@ std::optional<Material> materialFromKey(SDL_Keycode key) {
     case SDLK_9: return Material::Acid;
     case SDLK_0: return Material::Stone;
     case SDLK_P: return Material::Plant;
+    case SDLK_M: return Material::Metal;
+    case SDLK_E: return Material::Spark;
     default: return std::nullopt;
     }
 }
@@ -92,7 +94,7 @@ public:
         applyCursor();
 
         SPDLOG_INFO(
-            "左键绘制，右键擦除，上方工具栏切换画笔、手型和形状，H 手型，B 画笔，S 形状，R 重置视角，1-0 切换材料，P 植物，滚轮或 [ ] 调整笔刷，空格暂停，C 清空"
+            "左键绘制，右键擦除，上方工具栏切换画笔、手型和形状，H 手型，B 画笔，S 形状，R 重置视角，1-0 切换材料，P 植物，M 金属，E 电弧，滚轮或 [ ] 调整笔刷，空格暂停，C 清空"
         );
         refreshTitle(0.f, true);
     }
