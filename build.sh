@@ -1,43 +1,125 @@
-#!/bin/bash
-# 清理脚本：删除 output/macOS-debug 下除 _deps 外的所有内容
-# 用法：./clean_build.sh
+#!/usr/bin/env bash
+set -euo pipefail
 
-TARGET_DIR="output/macOS-debug"
-# 检查目标目录是否存在
-if [ ! -d "$TARGET_DIR" ]; then
-  echo "目录 $TARGET_DIR 不存在，无需清理"
-  exit 0
-fi
-# 进入目标目录
-cd "$TARGET_DIR" || exit 1
-echo "正在清理 $TARGET_DIR ..."
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUILD_TYPE="${BUILD_TYPE:-Debug}"
+CLEAN_MODE="none"
+RUN_AFTER_BUILD=0
+EXTRA_CMAKE_ARGS=()
 
-# 删除除 _deps 外的所有文件和文件夹
-for item in * .[!.]*; do
-  # 跳过特殊目录和文件
-  if [[ "$item" == "_deps" || "$item" == "." || "$item" == ".." ]]; then
-    continue
-  fi
+usage() {
+    cat <<'EOF'
+用法: ./build.sh [选项] [-- 额外 CMake 参数]
 
-  # 安全删除检查
-  if [ -e "$item" ]; then
-    echo "删除: $item"
-    rm -rf "$item"
-  fi
+选项:
+  -d, --debug       构建 Debug 版本（默认，内部开启 -O2 保证 60fps）
+  -r, --release     构建 Release 版本
+  -c, --clean       清理构建产物但保留 _deps 第三方源码缓存
+      --clean-all   彻底删除整个构建目录（包含 _deps）
+      --run         编译完成后直接启动 ParticleSim
+  -h, --help        显示本帮助信息
+
+环境变量（可选）:
+  VULKAN_SDK        指定 Vulkan SDK 路径（未设置时在 macOS/Linux 下自动探测）
+  CC / CXX          指定 C / C++ 编译器
+  CMAKE             指定 cmake 可执行文件
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -d|--debug)
+            BUILD_TYPE="Debug"
+            shift
+            ;;
+        -r|--release)
+            BUILD_TYPE="Release"
+            shift
+            ;;
+        -c|--clean)
+            CLEAN_MODE="keep_deps"
+            shift
+            ;;
+        --clean-all)
+            CLEAN_MODE="all"
+            shift
+            ;;
+        --run)
+            RUN_AFTER_BUILD=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            EXTRA_CMAKE_ARGS+=("$@")
+            break
+            ;;
+        *)
+            EXTRA_CMAKE_ARGS+=("$1")
+            shift
+            ;;
+    esac
 done
 
-echo "清理完成！保留的 _deps 目录内容："
-cd ../.. || exit 1
+CMAKE_BIN="${CMAKE:-cmake}"
+if ! command -v "$CMAKE_BIN" >/dev/null 2>&1; then
+    echo "错误: 未找到 cmake，请先安装 CMake (>= 3.21)。" >&2
+    exit 1
+fi
 
-echo "开始执行cmake配置："
+case "$(uname -s)" in
+    Darwin) OS_TAG="macOS" ;;
+    Linux)  OS_TAG="linux" ;;
+    *)      OS_TAG="build" ;;
+esac
 
-echo "VulkanSDK: $VULKAN_SDK"
-/opt/homebrew/bin/cmake -DCMAKE_BUILD_TYPE=Debug \
-  -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang \
-  -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ \
-  -S/Users/yinghai/dev/ParticleSim \
-  -B/Users/yinghai/dev/ParticleSim/output/macOS-debug \
-  -G Ninja
+BUILD_LOWER="$(printf '%s' "$BUILD_TYPE" | tr '[:upper:]' '[:lower:]')"
+BUILD_DIR="${BUILD_DIR:-${SCRIPT_DIR}/output/${OS_TAG}-${BUILD_LOWER}}"
 
-ninja -C ./output/macOS-debug
+# macOS 下若未显式导出 VULKAN_SDK，则尝试探测 ~/VulkanSDK/<version>/macOS
+if [[ -z "${VULKAN_SDK:-}" && "$OS_TAG" == "macOS" && -d "${HOME}/VulkanSDK" ]]; then
+    LATEST_SDK="$(find "${HOME}/VulkanSDK" -mindepth 2 -maxdepth 2 -type d -name macOS 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -n "$LATEST_SDK" ]]; then
+        export VULKAN_SDK="$LATEST_SDK"
+    fi
+fi
 
+if [[ "$CLEAN_MODE" == "all" && -d "$BUILD_DIR" ]]; then
+    echo "==> 删除整个构建目录: $BUILD_DIR"
+    rm -rf "$BUILD_DIR"
+elif [[ "$CLEAN_MODE" == "keep_deps" && -d "$BUILD_DIR" ]]; then
+    echo "==> 清理构建产物（保留 _deps 缓存）: $BUILD_DIR"
+    find "$BUILD_DIR" -mindepth 1 -maxdepth 1 ! -name '_deps' -exec rm -rf {} +
+fi
+
+GENERATOR_ARGS=()
+if [[ ! -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
+    if command -v ninja >/dev/null 2>&1; then
+        GENERATOR_ARGS=(-G Ninja)
+    fi
+fi
+
+echo "==> 配置项目 (${OS_TAG} / ${BUILD_TYPE})"
+if [[ -n "${VULKAN_SDK:-}" ]]; then
+    echo "    VULKAN_SDK: ${VULKAN_SDK}"
+fi
+
+"$CMAKE_BIN" \
+    -S "$SCRIPT_DIR" \
+    -B "$BUILD_DIR" \
+    -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+    ${GENERATOR_ARGS[@]+"${GENERATOR_ARGS[@]}"} \
+    ${EXTRA_CMAKE_ARGS[@]+"${EXTRA_CMAKE_ARGS[@]}"}
+
+echo "==> 编译 ParticleSim"
+"$CMAKE_BIN" --build "$BUILD_DIR" --parallel
+
+EXE_PATH="${BUILD_DIR}/ParticleSim"
+echo "==> 构建完成: ${EXE_PATH}"
+
+if [[ "$RUN_AFTER_BUILD" -eq 1 ]]; then
+    exec "$EXE_PATH"
+fi

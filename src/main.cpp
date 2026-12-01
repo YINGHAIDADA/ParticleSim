@@ -595,7 +595,9 @@ private:
 int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
+#if defined(__APPLE__)
     setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 1);
+#endif
     setup_logger();
     try {
         Application app;
