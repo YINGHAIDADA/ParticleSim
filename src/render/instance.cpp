@@ -26,10 +26,9 @@ void Render::createInstance() {
         PROJECT_VK_VERSION_PATCH
     );
 
-    std::vector<vk::LayerProperties> instanceSupportedLayers = VK_ERROR_AND_EMPRY_CHECK(
+    std::vector<vk::LayerProperties> instanceSupportedLayers = VK_ERROR_CHECK(
         vk::enumerateInstanceLayerProperties(),
-        "Instance support layers enumeration caused an error",
-        "Instance support layers enumeration returned no results"
+        "Instance support layers enumeration caused an error"
     );
 
     std::vector<vk::ExtensionProperties> instanceSupportExtensions = VK_ERROR_AND_EMPRY_CHECK(
