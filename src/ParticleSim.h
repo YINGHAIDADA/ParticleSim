@@ -71,7 +71,17 @@ private:
         uint8_t life = 0;
         uint8_t heat = 0;
         uint8_t charge = 0;
-        uint8_t updated = 0;
+        uint8_t updated : 1 = 0;
+        uint8_t oilFlame : 1 = 0;
+        uint8_t waterSoak : 4 = 0;
+        uint8_t oilSoak : 4 = 0;
+        uint8_t burn = 0;
+    };
+    static_assert(sizeof(Cell) == 8);
+
+    struct SmolderHeat {
+        int period = 0;
+        int gain = 1;
     };
 
     struct IntroLetter {
@@ -101,15 +111,20 @@ private:
     void moveSteam(int x, int y);
     void moveSpark(int x, int y);
     void moveGas(int x, int y);
-    void spawn(int x, int y, Material material, uint8_t life);
+    Cell* spawn(int x, int y, Material material, uint8_t life);
     void energize(int x, int y, uint8_t charge);
     void fuseSand(int cx, int cy);
     void moveCell(int x, int y, int nx, int ny);
     void explode(int cx, int cy);
     void radiate(int x, int y, int power, int reach);
     int nearestHeat(int x, int y) const;
-    int smolderDelay(int x, int y) const;
+    SmolderHeat smolderHeat(int x, int y, bool heatingOil) const;
     bool smolder(int x, int y);
+    void wickWood(Cell& wood, int x, int y);
+    bool oilExposed(int x, int y) const;
+    bool heatFuel(Cell& fuel, int x, int y, int gain);
+    bool burnFuel(Cell& fuel, int x, int y);
+    void emitOilFlame(int x, int y);
     void quench(int x, int y);
     void shove(int cx, int cy, int radius, int lift, int power, bool liquidsOnly);
     bool nudge(int& x, int& y, int cx, int cy, int lift, int distance);

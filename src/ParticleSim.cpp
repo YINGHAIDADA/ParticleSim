@@ -12,6 +12,16 @@ namespace {
 
 constexpr uint8_t kRefractory = 6;
 constexpr uint8_t kBrineThreshold = 4;
+constexpr int kWoodSoakCapacity = 8;
+constexpr int kLiquidSoak = 4;
+constexpr int kDryHeatPerUnit = 16;
+constexpr int kOilIgnition = 42;
+constexpr int kWoodIgnition = 36;
+constexpr int kPlantIgnition = 54;
+constexpr int kOilIgnitionBonus = 3;
+// Remaining burn ticks are spent every other simulation step.
+constexpr int kWoodBurnBase = 120;
+constexpr int kBurnTicksPerSoak = 10;
 
 enum class Phase : uint8_t { Empty, Static, Powder, Liquid, Gas };
 
@@ -430,7 +440,9 @@ void ParticleSimulator::igniteLetter(const IntroLetter& letter) {
     for (int y = letter.y; y < letter.y + letter.h; ++y) {
         for (int x = letter.x; x < letter.x + letter.w; ++x) {
             if (!inBounds(x, y)) continue;
-            if (peek(x, y).id == Material::Wood) setCell(x, y, Material::Fire);
+            if (peek(x, y).id == Material::Wood) {
+                become(at(x, y), x, y, Material::Fire, lifeFor(Material::Fire, rnd()));
+            }
         }
     }
 }
@@ -604,7 +616,12 @@ void ParticleSimulator::publish() {
         int b = vary(info.b, cell.shade, info.jitter);
         int alpha = info.a;
 
-        if (cell.id == Material::Fire) {
+        if (cell.oilFlame) {
+            r = std::min(255, 207 + int(cell.life) * 5);
+            g = std::clamp(38 + int(cell.life) * 9 + flicker * 2, 40, 250);
+            b = std::clamp((int(cell.life) - 8) * 4, 0, 48);
+            alpha = 255;
+        } else if (cell.id == Material::Fire) {
             if (cell.life > 120) {
                 r = 255;
                 g = std::clamp(245 + flicker, 0, 255);
@@ -641,7 +658,7 @@ void ParticleSimulator::publish() {
             g = std::clamp(206 + flicker / 3, 0, 255);
             b = 62;
             if (cell.life > 0) {
-                const int charred = std::min(int(cell.life) * 180 / 54, 180);
+                const int charred = std::min(int(cell.life) * 180 / kPlantIgnition, 180);
                 r = std::min(255, r + charred);
                 g = std::max(0, g - charred / 3);
                 b = std::max(0, b - charred / 2);
@@ -653,14 +670,18 @@ void ParticleSimulator::publish() {
             b = b + (248 - b) * bake / 120;
         } else if (cell.id == Material::Glass) {
             alpha = 100 + int(cell.shade % 36);
-        } else if ((cell.id == Material::Wood || cell.id == Material::Plant) && cell.life > 0) {
-            const int scale = cell.id == Material::Plant ? 54 : 36;
+        } else if (cell.id == Material::Wood || (cell.id == Material::Plant && cell.life > 0)) {
+            const int scale = cell.id == Material::Plant ? kPlantIgnition :
+                kWoodIgnition - kOilIgnitionBonus * int(cell.oilSoak);
             const int charred = std::min(int(cell.life) * 180 / scale, 180);
             r = std::min(255, r + charred);
             g = std::max(0, g - charred / 3);
             b = std::max(0, b - charred / 2);
+            r = r * (16 - int(cell.waterSoak)) / 16 + 7 * int(cell.oilSoak);
+            g = g * (16 - int(cell.waterSoak)) / 16 + 3 * int(cell.oilSoak);
+            b += 4 * int(cell.waterSoak);
         } else if (cell.id == Material::Oil && cell.life > 0) {
-            const int heat = std::min(255, int(cell.life) * 5);
+            const int heat = int(cell.life) * 105 / kOilIgnition;
             r = r + (255 - r) * heat / 255;
             g = g + (150 - g) * heat / 255;
             b = b + (16 - b) * heat / 255;
@@ -739,6 +760,13 @@ void ParticleSimulator::publish() {
             b = 0;
         }
 
+        if (cell.burn > 0) {
+            const bool oil = cell.id == Material::Oil;
+            r = (oil ? 245 : 220) + flicker;
+            g = (oil ? 85 + std::min(int(cell.burn), 80) : 75) + flicker * 2;
+            b = 8;
+        }
+
         out[0] = uint8_t(std::clamp(r, 0, 255));
         out[1] = uint8_t(std::clamp(g, 0, 255));
         out[2] = uint8_t(std::clamp(b, 0, 255));
@@ -766,6 +794,13 @@ void ParticleSimulator::setCell(int x, int y, Material material) {
     if (!inBounds(x, y)) return;
     const Cell& existing = peek(x, y);
     if (material == Material::Empty && existing.id == Material::Empty) return;
+    if ((material == Material::Fire || material == Material::Spark) &&
+        (existing.id == Material::Oil || existing.id == Material::Wood ||
+         (material == Material::Spark && existing.id == Material::Plant))) {
+        heatFuel(at(x, y), x, y, material == Material::Spark ? 16 : 4);
+        touch(x, y);
+        return;
+    }
     if (material == Material::Spark) {
         if (existing.id == Material::Metal) {
             if (existing.charge == 0) energize(x, y, 255);
@@ -784,8 +819,7 @@ void ParticleSimulator::setCell(int x, int y, Material material) {
             existing.id != Material::Smoke &&
             existing.id != Material::Steam &&
             existing.id != Material::Gas &&
-            existing.id != Material::Gunpowder &&
-            existing.id != Material::Oil) {
+            existing.id != Material::Gunpowder) {
             return;
         }
     }
@@ -794,9 +828,13 @@ void ParticleSimulator::setCell(int x, int y, Material material) {
     cell.id = material;
     cell.shade = material == Material::Plant ? uint8_t(rnd() % 150u) : uint8_t(rnd() & 255u);
     cell.updated = 0;
+    cell.oilFlame = 0;
     cell.life = lifeFor(material, rnd());
     cell.heat = 0;
     cell.charge = 0;
+    cell.waterSoak = 0;
+    cell.oilSoak = 0;
+    cell.burn = 0;
     account(x, y, old, material);
 }
 
@@ -902,7 +940,10 @@ bool ParticleSimulator::react(int x, int y) {
 
     if (usesLife(self.id)) {
         if (self.life == 0) {
-            if (self.id == Material::Fire) {
+            if (self.oilFlame) {
+                if ((rnd() & 15u) == 0) become(self, x, y, Material::Smoke, 38);
+                else become(self, x, y, Material::Empty, 0);
+            } else if (self.id == Material::Fire) {
                 become(self, x, y, Material::Smoke, uint8_t(50 + (rnd() % 50u)));
             } else if (self.id == Material::Ember && (rnd() & 1u) == 0) {
                 become(self, x, y, Material::Smoke, uint8_t(30 + (rnd() % 30u)));
@@ -912,7 +953,7 @@ bool ParticleSimulator::react(int x, int y) {
             return true;
         }
         if (self.id != Material::Gas || (m_frame & 1u) == 0) --self.life;
-        if (self.id == Material::Fire && self.life < 20 && (rnd() % 5u) == 0) {
+        if (self.id == Material::Fire && !self.oilFlame && self.life < 20 && (rnd() % 5u) == 0) {
             become(self, x, y, Material::Ember, uint8_t(24 + (rnd() % 20u)));
             return true;
         }
@@ -1053,11 +1094,14 @@ bool ParticleSimulator::react(int x, int y) {
         }
     }
 
-    if (self.id == Material::Wood) {
+    if (self.id == Material::Oil || self.id == Material::Wood) {
+        if (self.id == Material::Wood) wickWood(self, x, y);
+        if (self.burn > 0) return burnFuel(self, x, y);
         if (smolder(x, y)) return true;
     }
 
-    if (self.id == Material::Wood && self.life == 0 && y > 0) {
+    // Let dry wood absorb the first drop before using nearby free water to sprout.
+    if (self.id == Material::Wood && self.life == 0 && self.waterSoak > 0 && self.oilSoak == 0 && y > 0) {
         const Cell& abovePeek = peek(x, y - 1);
         if (abovePeek.id == Material::Water && abovePeek.life < kBrineThreshold && abovePeek.heat < 60 && (rnd() % 10u) == 0) {
             Cell& above = at(x, y - 1);
@@ -1095,45 +1139,26 @@ bool ParticleSimulator::react(int x, int y) {
             int nx = 0;
             int ny = 0;
             if (!neighborAt(x, y, direction, nx, ny)) continue;
-            const Material neighbor = peek(nx, ny).id;
-            if (neighbor != Material::Gunpowder && neighbor != Material::Oil) continue;
-            Cell& other = at(nx, ny);
-            if (other.id == Material::Gunpowder) {
+            if (peek(nx, ny).id == Material::Gunpowder) {
                 explode(nx, ny);
                 return true;
-            }
-            if (other.id == Material::Oil) {
-                become(other, nx, ny, Material::Fire, uint8_t(70 + (rnd() % 30u)));
-                spawn(nx, ny - 1, Material::Smoke, uint8_t(46 + (rnd() % 30u)));
-                break;
             }
         }
     }
 
     if (self.id == Material::Fire || self.id == Material::Lava) {
-        const int heat = self.id == Material::Lava ? 4 : 2;
         for (int i = 0; i < 4; ++i) {
             int nx = 0;
             int ny = 0;
             if (!neighborAt(x, y, i, nx, ny)) continue;
-            const Material neighbor = peek(nx, ny).id;
-            if (neighbor != Material::Gunpowder && neighbor != Material::Oil) continue;
-            Cell& other = at(nx, ny);
-            if (other.id == Material::Gunpowder) {
+            if (peek(nx, ny).id == Material::Gunpowder) {
                 explode(nx, ny);
                 return true;
             }
-            if (other.id == Material::Oil) {
-                other.life = uint8_t(std::min(255, int(other.life) + heat * 6));
-                if (other.life >= 48) {
-                    become(other, nx, ny, Material::Fire, uint8_t(70 + (rnd() % 30u)));
-                    spawn(nx, ny - 1, Material::Smoke, uint8_t(70 + (rnd() % 40u)));
-                    spawn(nx, ny - 2, Material::Ember, uint8_t(18 + (rnd() % 14u)));
-                }
-            }
         }
         if (self.id == Material::Lava) radiate(x, y, 6, 6);
-        else radiate(x, y, 3, 4);
+        else if (!self.oilFlame) radiate(x, y, 3, 4);
+        else if (((m_frame + self.shade) & 1u) == 0) radiate(x, y, 2, 2);
     }
 
     if (self.id == Material::Metal) {
@@ -1148,21 +1173,12 @@ bool ParticleSimulator::react(int x, int y) {
                 const bool cardinal = dx == 0 || dy == 0;
                 if (cardinal) {
                     if (nb.id == Material::Lava) sourceHeat = std::max(sourceHeat, 238);
-                    else if (nb.id == Material::Fire) sourceHeat = std::max(sourceHeat, 170);
+                    else if (nb.id == Material::Fire || nb.burn > 0) sourceHeat = std::max(sourceHeat, 170);
                     else if (nb.id == Material::Ember) sourceHeat = std::max(sourceHeat, 105);
                     else if (nb.id == Material::Stone && nb.life > self.heat) sourceHeat = std::max(sourceHeat, int(nb.life));
                     if (self.heat >= 135 && nb.id == Material::Gunpowder) {
                         explode(nx, ny);
                         return true;
-                    }
-                    if (self.heat >= 145 && nb.id == Material::Oil) {
-                        Cell& oil = at(nx, ny);
-                        oil.life = uint8_t(std::min(255, int(oil.life) + 12));
-                        touch(nx, ny);
-                        if (oil.life >= 48) {
-                            become(oil, nx, ny, Material::Fire, uint8_t(75 + (rnd() % 30u)));
-                            spawn(nx, ny - 1, Material::Smoke, uint8_t(50 + (rnd() % 30u)));
-                        }
                     }
                 }
                 if (nb.id == Material::Metal && int(self.heat) >= int(nb.heat) + 2) {
@@ -1229,23 +1245,17 @@ bool ParticleSimulator::react(int x, int y) {
                     become(self, x, y, Material::Empty, 0);
                     return true;
                 }
-                if (nb.id == Material::Gas || nb.id == Material::Oil) {
-                    Cell& fuel = at(nx, ny);
-                    become(fuel, nx, ny, Material::Fire, uint8_t(75 + (rnd() % 35u)));
-                    spawn(nx, ny - 1, Material::Smoke, uint8_t(40 + (rnd() % 30u)));
-                    if (nb.id == Material::Gas) shove(nx, ny, 4, 3, 3, false);
+                if (nb.id == Material::Oil ||
+                    ((dx == 0 || dy == 0) && (nb.id == Material::Wood || nb.id == Material::Plant))) {
+                    heatFuel(at(nx, ny), nx, ny, nb.id == Material::Oil ? kOilIgnition : 16);
                     become(self, x, y, Material::Empty, 0);
                     return true;
                 }
-                if ((dx == 0 || dy == 0) && (nb.id == Material::Wood || nb.id == Material::Plant)) {
-                    Cell& timber = at(nx, ny);
-                    const int ignite = timber.id == Material::Plant ? 54 : 36;
-                    timber.life = uint8_t(std::min(ignite, int(timber.life) + 16));
-                    touch(nx, ny);
-                    if (timber.life >= ignite) {
-                        become(timber, nx, ny, Material::Fire, uint8_t(165 + (rnd() % 40u)));
-                        spawn(nx, ny - 1, Material::Smoke, uint8_t(36 + (rnd() % 24u)));
-                    }
+                if (nb.id == Material::Gas) {
+                    Cell& fuel = at(nx, ny);
+                    become(fuel, nx, ny, Material::Fire, uint8_t(75 + (rnd() % 35u)));
+                    spawn(nx, ny - 1, Material::Smoke, uint8_t(40 + (rnd() % 30u)));
+                    shove(nx, ny, 4, 3, 3, false);
                     become(self, x, y, Material::Empty, 0);
                     return true;
                 }
@@ -1261,7 +1271,7 @@ bool ParticleSimulator::react(int x, int y) {
                 const int ny = y + dy;
                 if (!inBounds(nx, ny)) continue;
                 const Cell& nb = peek(nx, ny);
-                const bool hot = nb.id == Material::Fire ||
+                const bool hot = nb.burn > 0 || nb.id == Material::Fire ||
                     nb.id == Material::Lava ||
                     nb.id == Material::Ember ||
                     nb.id == Material::Spark ||
@@ -1343,14 +1353,31 @@ bool ParticleSimulator::slide(int x, int y, int dx, int maxDistance) {
     return landed != x && trySwap(x, y, landed, y);
 }
 
-void ParticleSimulator::spawn(int x, int y, Material material, uint8_t life) {
-    if (!inBounds(x, y) || peek(x, y).id != Material::Empty) return;
+ParticleSimulator::Cell* ParticleSimulator::spawn(int x, int y, Material material, uint8_t life) {
+    if (!inBounds(x, y) || peek(x, y).id != Material::Empty) return nullptr;
     Cell& cell = at(x, y);
     become(cell, x, y, material, life);
+    return &cell;
 }
 
 void ParticleSimulator::moveFire(int x, int y) {
-    const bool feeding = peek(x, y).life > 100;
+    const Cell& fire = peek(x, y);
+    if (fire.oilFlame) {
+        const uint32_t roll = rnd();
+        const int side = ((roll >> 3u) & 1u) != 0 ? 1 : -1;
+        // Brief pauses keep the base full; angled steps break up straight columns.
+        if ((roll & 7u) < 2u) {
+            if ((roll & 16u) != 0) trySwap(x, y, x + side, y);
+            return;
+        }
+        if ((roll & 7u) < 4u && trySwap(x, y, x + side, y - 1)) return;
+        if (trySwap(x, y, x, y - 1)) return;
+        if (trySwap(x, y, x + side, y - 1)) return;
+        trySwap(x, y, x - side, y - 1);
+        return;
+    }
+
+    const bool feeding = fire.life > 100;
     if ((rnd() % 20u) == 0) {
         const int spark = (rnd() & 1u) ? 1 : -1;
         spawn(x + spark, y - 1, Material::Ember, uint8_t(16 + (rnd() % 18u)));
@@ -1629,9 +1656,7 @@ void ParticleSimulator::stepElectricity(int minX, int minY, int maxX, int maxY) 
                         continue;
                     }
                     if (nb.id == Material::Oil) {
-                        Cell& oil = at(nx, ny);
-                        become(oil, nx, ny, Material::Fire, uint8_t(80 + (rnd() % 30u)));
-                        spawn(nx, ny - 1, Material::Smoke, uint8_t(45 + (rnd() % 30u)));
+                        heatFuel(at(nx, ny), nx, ny, kOilIgnition);
                         continue;
                     }
                     if (srcId == Material::Metal && nb.id == Material::Sand &&
@@ -1641,13 +1666,7 @@ void ParticleSimulator::stepElectricity(int minX, int minY, int maxX, int maxY) 
                     }
                     if ((dx == 0 || dy == 0) && (nb.id == Material::Wood || nb.id == Material::Plant) &&
                         (rnd() & 1u) == 0) {
-                        Cell& timber = at(nx, ny);
-                        const int ignite = timber.id == Material::Plant ? 54 : 36;
-                        timber.life = uint8_t(std::min(ignite, int(timber.life) + 6));
-                        touch(nx, ny);
-                        if (timber.life >= ignite) {
-                            become(timber, nx, ny, Material::Fire, uint8_t(160 + (rnd() % 40u)));
-                        }
+                        heatFuel(at(nx, ny), nx, ny, 6);
                     }
                 }
             }
@@ -1771,6 +1790,7 @@ int ParticleSimulator::nearestHeat(int x, int y) const {
             int reach = 0;
             if (other.id == Material::Lava) reach = 6;
             else if (other.id == Material::Fire) reach = 4;
+            else if (other.burn > 0) reach = 2;
             else if (other.id == Material::Stone && other.life > 0) {
                 if (other.life >= 120) reach = 5;
                 else if (other.life >= 60) reach = 3;
@@ -1786,18 +1806,29 @@ int ParticleSimulator::nearestHeat(int x, int y) const {
     return closest;
 }
 
-int ParticleSimulator::smolderDelay(int x, int y) const {
+ParticleSimulator::SmolderHeat ParticleSimulator::smolderHeat(int x, int y, bool heatingOil) const {
+    // Let adjacent burning oil drive the fast front, independently of the visible plume.
+    int contact = 0;
     for (int i = 0; i < 4; ++i) {
         int nx = 0;
         int ny = 0;
         if (!neighborAt(x, y, i, nx, ny)) continue;
         const Cell& other = at(nx, ny);
-        if (other.id == Material::Lava) return 1;
-        if (other.id == Material::Fire) return 1;
-        if (other.id == Material::Ember) return 2;
-        if (other.id == Material::Metal && other.heat >= 150) return 1;
-        if (other.id == Material::Metal && other.heat >= 95) return 2;
+        if (heatingOil && other.oilFlame) continue;
+        if (heatingOil && other.id == Material::Oil && other.burn > 0) {
+            return {1, kOilIgnition / 2};
+        }
+        if (other.id == Material::Lava || other.id == Material::Fire ||
+            (other.id == Material::Metal && other.heat >= 150)) {
+            if (!heatingOil) return {1};
+            contact = 1;
+        } else if (other.id == Material::Ember || (other.id == Material::Metal && other.heat >= 95)) {
+            if (contact != 1) contact = 2;
+        } else if (other.burn > 0 && contact == 0) {
+            contact = 3;
+        }
     }
+    if (contact != 0) return {contact};
 
     int closest = 7;
     for (int dy = -6; dy <= 6; ++dy) {
@@ -1808,42 +1839,160 @@ int ParticleSimulator::smolderDelay(int x, int y) const {
             const int ny = y + dy;
             if (!inBounds(nx, ny)) continue;
             const Cell& other = at(nx, ny);
+            if (heatingOil && other.oilFlame) continue;
             int reach = 0;
             if (other.id == Material::Lava) reach = 6;
             else if (other.id == Material::Fire) reach = 4;
             else if (other.id == Material::Ember) reach = 2;
+            else if (other.burn > 0) reach = 2;
             else if (other.id == Material::Stone && other.life >= 60) reach = 4;
             else if (other.id == Material::Metal && other.heat >= 90) reach = 4;
             if (dist <= reach) closest = dist;
         }
     }
-    if (closest > 6) return 0;
-    return 2 + closest;
+    if (closest > 6) return {};
+    return {2 + closest};
 }
 
 bool ParticleSimulator::smolder(int x, int y) {
     Cell& self = at(x, y);
-    const bool plant = self.id == Material::Plant;
-    const int ignite = plant ? 54 : 36;
-    const int delay = smolderDelay(x, y);
-    if (delay <= 0) {
-        if (self.life > 0 && (m_frame & 7u) == 0) --self.life;
+    const bool oil = self.id == Material::Oil;
+    const bool exposed = !oil || oilExposed(x, y);
+    if (oil && exposed && self.life == kOilIgnition) return heatFuel(self, x, y, 0);
+    const SmolderHeat heating = exposed ? smolderHeat(x, y, oil) : SmolderHeat{};
+    if (heating.period == 0) {
+        if ((m_frame & 7u) == 0) {
+            if (self.life > 0) --self.life;
+            if (self.id == Material::Wood && self.heat > 0) --self.heat;
+        }
         return false;
     }
 
-    const int period = std::max(1, plant && delay > 1 ? delay + 1 : delay);
+    const int period = heating.period + (self.id == Material::Plant && heating.period > 1 ? 1 : 0);
     if ((m_frame % uint32_t(period)) != 0) return false;
-    if (self.life < ignite) ++self.life;
-    if (self.life * 2 >= ignite && self.life < ignite && (rnd() % 4u) == 0) {
-        spawn(x, y - 1, Material::Smoke, uint8_t(28 + (rnd() % 20u)));
+    return heatFuel(self, x, y, heating.gain);
+}
+
+void ParticleSimulator::wickWood(Cell& wood, int x, int y) {
+    const uint32_t phase = m_frame + uint32_t(x) * 3u + uint32_t(y) * 5u;
+    const bool wickTick = (phase & 7u) == 0;
+    const int room = kWoodSoakCapacity - wood.waterSoak - wood.oilSoak;
+    if (room == 0 || (!wickTick && room != kWoodSoakCapacity)) return;
+
+    const int start = int((phase >> 3u) & 3u);
+    for (int i = 0; i < 4; ++i) {
+        int nx = 0;
+        int ny = 0;
+        if (!neighborAt(x, y, (start + i) & 3, nx, ny)) continue;
+        const Cell& neighbor = peek(nx, ny);
+
+        if (room >= kLiquidSoak &&
+            (neighbor.id == Material::Water ||
+             (neighbor.id == Material::Oil && neighbor.burn == 0 && wood.burn == 0))) {
+            if (neighbor.id == Material::Water) {
+                wood.waterSoak += kLiquidSoak;
+            } else {
+                wood.oilSoak += kLiquidSoak;
+            }
+            const Material residue = neighbor.id == Material::Water && neighbor.life >= 25 ?
+                Material::Salt : Material::Empty;
+            become(at(nx, ny), nx, ny, residue, 0);
+        } else if (wickTick && neighbor.id == Material::Wood && neighbor.waterSoak >= wood.waterSoak + 2) {
+            --at(nx, ny).waterSoak;
+            ++wood.waterSoak;
+        } else if (wickTick && wood.burn == 0 && neighbor.id == Material::Wood && neighbor.burn == 0 &&
+                   neighbor.oilSoak >= wood.oilSoak + 2) {
+            --at(nx, ny).oilSoak;
+            ++wood.oilSoak;
+        } else {
+            continue;
+        }
+        if (wood.waterSoak > 0) {
+            wood.life = 0;
+            if (wood.burn > 0) {
+                wood.oilSoak = std::max(0, (int(wood.burn) - kWoodBurnBase) / kBurnTicksPerSoak);
+                wood.burn = 0;
+                spawn(x, y - 1, Material::Steam, 52);
+            }
+        }
+        touch(x, y);
+        return;
     }
-    if (self.life >= ignite) {
-        become(self, x, y, Material::Fire, uint8_t(170 + (rnd() % 40u)));
-        spawn(x, y - 1, Material::Smoke, uint8_t(40 + (rnd() % 30u)));
-        spawn(x + ((rnd() & 1u) ? 1 : -1), y - 1, Material::Ember, uint8_t(16 + (rnd() % 12u)));
-        return true;
+}
+
+bool ParticleSimulator::oilExposed(int x, int y) const {
+    for (int i = 0; i < 4; ++i) {
+        int nx = 0;
+        int ny = 0;
+        if (!neighborAt(x, y, i, nx, ny)) continue;
+        const Phase phase = infoOf(peek(nx, ny).id).phase;
+        if (phase == Phase::Empty || phase == Phase::Gas) return true;
     }
     return false;
+}
+
+bool ParticleSimulator::heatFuel(Cell& fuel, int x, int y, int gain) {
+    if (fuel.burn > 0) return false;
+    if (fuel.waterSoak > 0) {
+        const int drying = int(fuel.heat) + gain;
+        if (drying >= kDryHeatPerUnit) {
+            if ((fuel.waterSoak & 1u) == 0) spawn(x, y - 1, Material::Steam, 52);
+            --fuel.waterSoak;
+            fuel.heat = fuel.waterSoak == 0 ? 0 : uint8_t(drying - kDryHeatPerUnit);
+        } else {
+            fuel.heat = uint8_t(drying);
+        }
+        return false;
+    }
+
+    const bool oil = fuel.id == Material::Oil;
+    const int ignition = oil ? kOilIgnition : (fuel.id == Material::Plant ? kPlantIgnition :
+        kWoodIgnition - kOilIgnitionBonus * int(fuel.oilSoak));
+    if (oil && fuel.life == 0 && gain > 0) touch(x, y);
+    fuel.life = uint8_t(std::min(ignition, int(fuel.life) + gain));
+    if (fuel.life < ignition) {
+        if (!oil && fuel.life * 2 >= ignition && (rnd() % 4u) == 0) {
+            spawn(x, y - 1, Material::Smoke, uint8_t(28 + (rnd() % 20u)));
+        }
+        return false;
+    }
+
+    if (oil || fuel.oilSoak > 0) {
+        if (oil && !oilExposed(x, y)) return false;
+        fuel.life = 0;
+        fuel.burn = oil ? uint8_t(150 + rnd() % 36u) : uint8_t(kWoodBurnBase + kBurnTicksPerSoak * fuel.oilSoak);
+        if (oil) emitOilFlame(x, y);
+        else spawn(x, y - 1, Material::Fire, 52);
+        touch(x, y);
+        return false;
+    }
+
+    become(fuel, x, y, Material::Fire, uint8_t(170 + (rnd() % 40u)));
+    spawn(x, y - 1, Material::Smoke, uint8_t(40 + (rnd() % 30u)));
+    spawn(x + ((rnd() & 1u) ? 1 : -1), y - 1, Material::Ember, uint8_t(16 + (rnd() % 12u)));
+    return true;
+}
+
+bool ParticleSimulator::burnFuel(Cell& fuel, int x, int y) {
+    if ((m_frame & 1u) == 0 && --fuel.burn == 0) {
+        become(fuel, x, y, Material::Smoke, 58);
+        return true;
+    }
+    if (fuel.id == Material::Oil) {
+        const uint32_t chance = fuel.burn > 24 ? 6u : 2u;
+        if (peek(x, y - 1).id == Material::Empty && (rnd() & 7u) < chance) emitOilFlame(x, y);
+    } else if ((m_frame & 3u) == 0 && peek(x, y - 1).id == Material::Empty && (rnd() % 8u) == 0) {
+        const bool flame = (rnd() & 3u) != 0;
+        spawn(x, y - 1, flame ? Material::Fire : Material::Smoke, flame ? 52 : 70);
+    }
+    return false;
+}
+
+void ParticleSimulator::emitOilFlame(int x, int y) {
+    if (peek(x, y - 1).id != Material::Empty) return;
+    if (Cell* flame = spawn(x, y - 1, Material::Fire, uint8_t(12 + rnd() % 11u))) {
+        flame->oilFlame = 1;
+    }
 }
 
 void ParticleSimulator::radiate(int x, int y, int power, int reach) {
@@ -1857,7 +2006,7 @@ void ParticleSimulator::radiate(int x, int y, int power, int reach) {
             const int ny = y + dy;
             if (!inBounds(nx, ny)) continue;
             const Cell& probed = peek(nx, ny);
-            if (probed.id != Material::Sand && probed.id != Material::Oil && probed.id != Material::Gunpowder) {
+            if (probed.id != Material::Sand && probed.id != Material::Gunpowder) {
                 continue;
             }
             Cell& other = at(nx, ny);
@@ -1865,12 +2014,6 @@ void ParticleSimulator::radiate(int x, int y, int power, int reach) {
             if (other.id == Material::Sand) {
                 other.life = uint8_t(std::min(255, int(other.life) + gain));
                 if (other.life >= kBake) become(other, nx, ny, Material::Glass, 0);
-            } else if (other.id == Material::Oil && dist > 1) {
-                other.life = uint8_t(std::min(255, int(other.life) + gain));
-                if (other.life >= 48) {
-                    become(other, nx, ny, Material::Fire, uint8_t(70 + (rnd() % 30u)));
-                    spawn(nx, ny - 1, Material::Smoke, uint8_t(50 + (rnd() % 30u)));
-                }
             } else if (other.id == Material::Gunpowder) {
                 other.life = uint8_t(std::min(255, int(other.life) + std::max(1, gain / 2)));
                 if (other.life >= 80) {
@@ -2101,6 +2244,10 @@ void ParticleSimulator::become(Cell& cell, int x, int y, Material material, uint
     cell.life = life;
     cell.heat = 0;
     cell.charge = 0;
+    cell.waterSoak = 0;
+    cell.oilSoak = 0;
+    cell.burn = 0;
+    cell.oilFlame = 0;
     cell.shade = uint8_t(rnd() & 255u);
     cell.updated = 1;
     account(x, y, old, material);
@@ -2172,7 +2319,7 @@ const ParticleSimulator::Chunk* ParticleSimulator::findChunk(int x, int y) const
 }
 
 bool ParticleSimulator::keepsAwake(const Cell& cell) const {
-    if (cell.charge > 0 || cell.heat > 0) return true;
+    if (cell.charge > 0 || cell.heat > 0 || cell.burn > 0) return true;
     switch (cell.id) {
     case Material::Empty:
     case Material::Glass:
