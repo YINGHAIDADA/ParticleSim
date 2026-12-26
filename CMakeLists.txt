@@ -35,6 +35,11 @@ set(SDL_STATIC ON CACHE BOOL "Build SDL3 static library" FORCE)
 set(SDL_SHARED OFF CACHE BOOL "Disable SDL3 shared library" FORCE)
 set(SDL_TEST_LIBRARY OFF CACHE BOOL "Disable SDL3 test library" FORCE)
 
+if(EMSCRIPTEN)
+    set(SDL_VULKAN OFF)
+    set(SDL_GPU OFF)
+endif()
+
 if(PARTICLESIM_USE_SYSTEM_DEPS)
     find_package(spdlog CONFIG QUIET)
     find_package(SDL3 CONFIG QUIET)
@@ -66,6 +71,32 @@ if(TARGET SDL3::SDL3-static)
     set(PARTICLESIM_SDL_TARGET SDL3::SDL3-static)
 else()
     set(PARTICLESIM_SDL_TARGET SDL3::SDL3)
+endif()
+
+add_executable(${PROJECT_NAME} src/main.cpp src/ParticleSim.cpp src/Hud.cpp)
+target_link_libraries(${PROJECT_NAME} PRIVATE ${PARTICLESIM_SDL_TARGET} spdlog::spdlog)
+
+# Keep symbols in Debug without leaving the simulation hot loop unoptimized.
+target_compile_options(${PROJECT_NAME} PRIVATE
+    $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:Clang,AppleClang,GNU>>:-O2>
+    $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:MSVC>>:/O2>
+)
+
+if(EMSCRIPTEN)
+    set(web_shell "${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html")
+    target_sources(${PROJECT_NAME} PRIVATE src/render/web_render.cpp)
+    set_target_properties(${PROJECT_NAME} PROPERTIES SUFFIX ".html" LINK_DEPENDS "${web_shell}")
+    target_compile_options(${PROJECT_NAME} PRIVATE -fexceptions)
+    target_link_options(${PROJECT_NAME} PRIVATE
+        -fexceptions
+        -sMIN_WEBGL_VERSION=2
+        -sMAX_WEBGL_VERSION=2
+        -sALLOW_MEMORY_GROWTH=1
+        -sENVIRONMENT=web
+        -sEXIT_RUNTIME=1
+        "SHELL:--shell-file \"${web_shell}\""
+    )
+    return()
 endif()
 
 # -----------------------------------------------------------------------------
@@ -178,20 +209,10 @@ file(WRITE "${CMAKE_BINARY_DIR}/generated/shader_path.h"
 # Application target
 # -----------------------------------------------------------------------------
 file(GLOB_RECURSE PROJECT_RENDER_SOURCE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/*.cpp")
+list(FILTER PROJECT_RENDER_SOURCE_FILES EXCLUDE REGEX "/web_render\\.cpp$")
 
-add_executable(${PROJECT_NAME}
-    src/main.cpp
-    src/ParticleSim.cpp
-    src/Hud.cpp
-    ${PROJECT_RENDER_SOURCE_FILES}
-)
+target_sources(${PROJECT_NAME} PRIVATE ${PROJECT_RENDER_SOURCE_FILES})
 add_dependencies(${PROJECT_NAME} ParticleSimShaders)
-
-# Keep symbols in Debug while optimizing the cellular-automata inner loop to hold 60 fps.
-target_compile_options(${PROJECT_NAME} PRIVATE
-    $<$<AND:$<CONFIG:Debug>,$<OR:$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>,$<CXX_COMPILER_ID:GNU>>>:-O2>
-    $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:MSVC>>:/O2>
-)
 
 target_include_directories(${PROJECT_NAME} BEFORE PRIVATE
     ${Vulkan_INCLUDE_DIRS}
@@ -202,11 +223,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     "${CMAKE_BINARY_DIR}/generated"
 )
 
-target_link_libraries(${PROJECT_NAME} PRIVATE
-    Vulkan::Vulkan
-    ${PARTICLESIM_SDL_TARGET}
-    spdlog::spdlog
-)
+target_link_libraries(${PROJECT_NAME} PRIVATE Vulkan::Vulkan)
 
 if(APPLE)
     set(_mac_rpaths "")

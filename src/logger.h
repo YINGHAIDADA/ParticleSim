@@ -3,8 +3,12 @@
 #define SPDLOG_ACTIVE_LEVEL SPDLOG_LEVEL_TRACE  // 启用所有日志级别
 #define SPDLOG_ENABLE_SOURCE_LOC  // 启用源位置支持
 #include <spdlog/spdlog.h>
+#ifdef __EMSCRIPTEN__
+#include <spdlog/sinks/stdout_sinks.h>
+#else
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
+#endif
 #include <spdlog/pattern_formatter.h>
 
 
@@ -81,17 +85,26 @@ private:
     }
 };
 void setup_logger() {
+#ifdef __EMSCRIPTEN__
+    auto console_sink = std::make_shared<spdlog::sinks::stdout_sink_st>();
+#else
     auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>("logs.log", true);
     auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+#endif
     
     auto formatter = std::make_unique<spdlog::pattern_formatter>();
     formatter->add_flag<SourceLocationFormatter>('@').set_pattern("[%Y-%m-%d %T.%e] [%^%l%$] %@ %v");
     
+#ifdef __EMSCRIPTEN__
+    console_sink->set_formatter(std::move(formatter));
+    auto logger = std::make_shared<spdlog::logger>("location_logger", console_sink);
+#else
     console_sink->set_formatter(formatter->clone());
     file_sink->set_formatter(std::move(formatter));
 
     std::vector<spdlog::sink_ptr> sinks = {console_sink, file_sink};
     auto logger = std::make_shared<spdlog::logger>("location_logger", sinks.begin(), sinks.end());
+#endif
     logger->set_level(spdlog::level::trace);
     logger->flush_on(spdlog::level::info);
     

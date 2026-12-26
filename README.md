@@ -2,7 +2,7 @@
 
 # ParticleSim
 
-**基于 C++23、SDL3 与 Vulkan 的无边界落沙与元素反应沙盒**
+**基于 C++23 和 SDL3 的无边界落沙与元素反应沙盒 · Vulkan 桌面版 / WebAssembly 网页版**
 
 <p>
   <img src="https://img.shields.io/github/contributors/yinghaidada/ParticleSim?color=0088ff&style=for-the-badge&logo=github" alt="Contributors">
@@ -27,8 +27,8 @@
 - **无限分块世界与高性能调度**
   - 世界按 `64×64` 区块按需分配（`std::unordered_map` 稀疏存储），开场以一圈正方形石框作为初始舞台并自动播放 `particleSim` 点火开场秀（点击鼠标立即接管）。
   - 内置**静止区块休眠**、**视口邻域外自动冻结**、**无支撑远端自由落体回收**与 `O(1)` 占用计数，CPU 开销只随视野内活跃反应规模变化。
-- **Vulkan 后期管线与整数倍像素缩放**
-  - 双帧并发（Frames in Flight）流式上传 + 半分辨率双通道 11-tap 高斯模糊：火焰/岩浆投射暖橙色局部热照明，电弧/通电导线投射冷青色电光与辉光。
+- **桌面与网页后期管线、整数倍像素缩放**
+  - Vulkan（桌面）和 WebGL2（网页）共用 CPU 像素缓冲，分别以输出宽高的 `1/8` 和 `1/16` 生成冷暖光照与泛光。火焰、岩浆发暖光，电弧、通电导线发冷光。
   - 支持 `1/5` 至 `16X` 整数倍像素对齐缩放（顶栏实时显示倍率），放大保持锐利正方形像素，缩小时整块采样不丢失单像素粒子。
 - **画布创作工具栏**
   - 左侧常驻材料调色盘，顶部工具栏提供 **画笔（`DRAW`）**、**手型拖拽缩放（`HAND`）** 与 **形状工具（`SHAPE`）**，支持矩形/圆形、实心填充（`FILL`）/笔刷宽度描边（`STROKE`）及拖拽实时半透明预览。
@@ -37,9 +37,27 @@
 
 ## 环境依赖与构建指南
 
+### 网页版（WebAssembly + WebGL2）
+
+安装 [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html)、CMake 3.21+ 和 Ninja。启用 emsdk 环境后，进入 ParticleSim 仓库运行（已用 Emscripten 4.0.8 验证）：
+
+```bash
+# macOS / Linux：在终端加载 emsdk（Windows 使用 emsdk_env.bat）
+source /path/to/emsdk/emsdk_env.sh
+emcmake cmake -S . -B output/web-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build output/web-release --parallel
+python3 -m http.server 8000 --bind 127.0.0.1 --directory output/web-release
+```
+
+用支持 WebGL2 的浏览器打开 [http://127.0.0.1:8000/ParticleSim.html](http://127.0.0.1:8000/ParticleSim.html)。点击画布聚焦后即可使用鼠标、滚轮和下方列出的快捷键。网页版使用单线程，无需 Vulkan SDK 或跨源隔离配置。
+
+部署时把构建生成的 `ParticleSim.html`、`ParticleSim.js` 和 `ParticleSim.wasm` 放进同一个静态网站目录，通过 HTTP(S) 访问。服务器应以 `application/wasm` 提供 `.wasm`；直接双击 HTML 不能加载 WASM。若页面提示 WebGL2 不可用，请检查浏览器的图形加速设置。
+
+### 桌面版（Vulkan）
+
 项目使用 **CMake (>= 3.21)** 构建，`SDL3` 与 `spdlog` 会在首次配置时通过 CMake `FetchContent` 自动拉取并静态编译，无需手动安装；只需准备 **C++23 编译器**与 **Vulkan SDK（含 `glslangValidator` 或 `glslc`）**。
 
-### 1. 安装前置依赖
+#### 1. 安装前置依赖
 
 <details open>
 <summary><b>macOS (Apple Silicon / Intel)</b></summary>
@@ -82,14 +100,14 @@
 
 ---
 
-### 2. 克隆与编译运行
+#### 2. 克隆与编译运行
 
 ```bash
 git clone https://github.com/yinghaidada/ParticleSim.git
 cd ParticleSim
 ```
 
-#### macOS / Linux 一键脚本
+##### macOS / Linux 一键脚本
 ```bash
 # 编译并直接启动（默认 Debug 配置，模拟热循环已启用 -O2 保持 60fps）
 ./build.sh --run
@@ -101,7 +119,7 @@ cd ParticleSim
 ./build.sh --clean
 ```
 
-#### 通用跨平台 CMake 命令（macOS / Linux / Windows PowerShell）
+##### 通用跨平台 CMake 命令（macOS / Linux / Windows PowerShell）
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
@@ -163,7 +181,8 @@ ParticleSim/
 │   ├── ParticleSim.h/cpp # 64x64 无限区块落沙核心、元素与电化学反应、休眠与裁剪调度
 │   ├── Hud.h/cpp         # CPU 位图字体、左侧调色盘、顶部工具栏、形状预览与像素对齐网格计算
 │   ├── logger.h          # spdlog 日志配置
-│   └── render/           # Vulkan 渲染后端（实例、交换链、双缓冲上传、泛光与局部光照管线）
+│   └── render/           # Vulkan / WebGL2 渲染后端与共用呈现接口
+├── web/shell.html        # Emscripten 网页入口模板
 ├── CMakeLists.txt        # 跨平台 CMake 构建定义（自动探测 Vulkan SDK 与着色器编译器）
 ├── CMakePresets.json     # macOS / Linux / Windows 标准构建预设
 └── build.sh              # macOS / Linux 便捷构建与运行脚本

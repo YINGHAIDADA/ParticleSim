@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ParticleSim</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101013; }
+    body { margin: 0; min-height: 100dvh; display: grid; place-items: center; }
+    main { padding: .5rem; text-align: center; }
+    #canvas {
+      display: block;
+      width: min(calc(100vw - 1rem), calc((100dvh - 4.5rem) * 1258 / 848), 1258px);
+      aspect-ratio: 1258 / 848;
+      height: auto;
+      background: #191919;
+      image-rendering: pixelated;
+      outline: 1px solid #44444d;
+    }
+    #canvas:focus-visible { outline-color: #83b7ff; }
+    p { margin: .6rem 0 0; color: #b7b7bf; font-size: .85rem; }
+    #status { color: #ffc98f; }
+  </style>
+</head>
+<body>
+  <main>
+    <canvas id="canvas" tabindex="0" aria-label="ParticleSim 粒子画布"></canvas>
+    <p>B 画笔 · H 手型 · S 形状 · R 重置视角 · 空格暂停</p>
+    <p id="status" role="status">正在加载 ParticleSim…</p>
+  </main>
+  <script>
+    const canvas = document.getElementById('canvas');
+    const status = document.getElementById('status');
+    function showStatus(text) {
+      status.textContent = text;
+      status.hidden = !text;
+    }
+    canvas.addEventListener('pointerdown', () => canvas.focus({preventScroll: true}));
+    canvas.addEventListener('contextmenu', event => event.preventDefault());
+    canvas.addEventListener('wheel', event => event.preventDefault(), {passive: false});
+    // Hide the status as soon as the application delivers its first frame.
+    var Module = {
+      canvas,
+      particleSimStatus: showStatus,
+      onAbort: reason => showStatus(`无法启动 ParticleSim：${reason}`),
+    };
+    window.addEventListener('error', event => {
+      if (event.target instanceof HTMLScriptElement) showStatus('加载失败，请通过 HTTP 服务访问并确认构建产物齐全。');
+    }, true);
+  </script>
+  {{{ SCRIPT }}}
+</body>
+</html>

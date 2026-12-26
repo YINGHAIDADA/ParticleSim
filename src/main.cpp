@@ -1,6 +1,11 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/html5.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -15,9 +20,18 @@
 #include "Hud.h"
 #include "ParticleSim.h"
 #include "logger.h"
-#include "render/render.h"
+#include "render/presenter.h"
 
 namespace {
+
+#ifdef __EMSCRIPTEN__
+EM_JS(void, webStatus, (const char* message), {
+    Module['particleSimStatus'](UTF8ToString(message));
+});
+EM_JS(bool, webCanvasFocused, (), {
+    return !document.hidden && document.activeElement === Module['canvas'];
+});
+#endif
 
 struct WindowDelete {
     void operator()(SDL_Window* window) const {
@@ -57,11 +71,21 @@ public:
             throw std::runtime_error(SDL_GetError());
         }
 
+#ifdef __EMSCRIPTEN__
+        SDL_SetHint(SDL_HINT_EMSCRIPTEN_KEYBOARD_ELEMENT, "#canvas");
+        constexpr auto windowFlags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+#else
+        constexpr auto windowFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
+#endif
         m_Window.reset(SDL_CreateWindow(
             "ParticleSim",
             kWindowWidth,
             kWindowHeight,
-            SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE
+            windowFlags
         ));
         if (!m_Window) {
             throw std::runtime_error(SDL_GetError());
@@ -74,17 +98,18 @@ public:
             pixelWidth = kWindowWidth;
             pixelHeight = kWindowHeight;
         }
-        m_WindowPixels = vk::Extent2D{static_cast<uint32_t>(pixelWidth), static_cast<uint32_t>(pixelHeight)};
-
+#ifdef __EMSCRIPTEN__
+        // Keep simulation cost and HUD scale independent of CSS size and device pixel ratio.
+        constexpr int simWidth = kWindowWidth / 2;
+        constexpr int simHeight = kWindowHeight / 2;
+#else
         const int simWidth = std::max(pixelWidth / 2, 64);
         const int simHeight = std::max(pixelHeight / 2, 64);
+#endif
         m_Simulation = std::make_unique<ParticleSimulator>(simWidth, simHeight);
-        m_Render = std::make_unique<Render>(m_Window.get());
-        m_Render->init(
-            m_WindowPixels,
-            static_cast<uint32_t>(m_Simulation->width()),
-            static_cast<uint32_t>(m_Simulation->height())
-        );
+        m_Render = makePresenter(m_Window.get(), pixelWidth, pixelHeight, simWidth, simHeight);
+        m_PixelWidth = pixelWidth;
+        m_PixelHeight = pixelHeight;
 
         m_HomeX = m_CamX = m_Simulation->viewX();
         m_HomeY = m_CamY = m_Simulation->viewY();
@@ -97,6 +122,7 @@ public:
             "左键绘制，右键擦除，上方工具栏切换画笔、手型和形状，H 手型，B 画笔，S 形状，R 重置视角，1-0 切换材料，P 植物，M 金属，E 电弧，滚轮或 [ ] 调整笔刷，空格暂停，C 清空"
         );
         refreshTitle(0.f, true);
+        m_LastFrame = std::chrono::steady_clock::now();
     }
 
     ~Application() {
@@ -107,69 +133,67 @@ public:
         SDL_Quit();
     }
 
-    void run() {
-        auto last = std::chrono::steady_clock::now();
-        while (m_Running) {
-            const auto now = std::chrono::steady_clock::now();
-            const float deltaTime = std::chrono::duration<float>(now - last).count();
-            last = now;
+    bool tick() {
+        const auto now = std::chrono::steady_clock::now();
+        float deltaTime = std::chrono::duration<float>(now - m_LastFrame).count();
+        m_LastFrame = now;
 
-            handleEvents();
-            m_Simulation->update(deltaTime);
-            int simX = 0;
-            int simY = 0;
-            if (m_Tool == CanvasTool::Brush && m_Painting && simPixel(m_PointerX, m_PointerY, simX, simY) &&
-                !overHud(m_PointerX, m_PointerY)) {
-                m_Simulation->paint(simX, simY, m_Simulation->brushRadius(), brushMaterial());
-            }
-            m_Simulation->setView(m_CamX, m_CamY, m_Zoom);
-            m_Simulation->publish();
-            if (m_Shaping) {
-                uint8_t previewR = 180;
-                uint8_t previewG = 80;
-                uint8_t previewB = 80;
-                if (!m_ShapeErase) m_Simulation->materialRgb(m_Simulation->material(), previewR, previewG, previewB);
-                drawShapePreview(
-                    m_Simulation->pixelData(),
-                    m_Simulation->width(),
-                    m_Simulation->height(),
-                    m_CamX,
-                    m_CamY,
-                    m_Zoom,
-                    m_ShapeX0,
-                    m_ShapeY0,
-                    m_ShapeX1,
-                    m_ShapeY1,
-                    m_Form,
-                    m_Style,
-                    m_Simulation->brushRadius(),
-                    previewR,
-                    previewG,
-                    previewB
-                );
-            }
-            drawHud(
+#ifdef __EMSCRIPTEN__
+        syncCanvasSize();
+        deltaTime = std::min(deltaTime, 0.05f);
+#endif
+        handleEvents();
+        if (!m_Running) return false;
+#ifdef __EMSCRIPTEN__
+        if (!webCanvasFocused()) cancelGesture();
+#endif
+        m_Simulation->update(deltaTime);
+        int simX = 0;
+        int simY = 0;
+        if (m_Tool == CanvasTool::Brush && m_Painting && simPixel(m_PointerX, m_PointerY, simX, simY) &&
+            !overHud(m_PointerX, m_PointerY)) {
+            m_Simulation->paint(simX, simY, m_Simulation->brushRadius(), brushMaterial());
+        }
+        m_Simulation->setView(m_CamX, m_CamY, m_Zoom);
+        m_Simulation->publish();
+        if (m_Shaping) {
+            uint8_t previewR = 180;
+            uint8_t previewG = 80;
+            uint8_t previewB = 80;
+            if (!m_ShapeErase) m_Simulation->materialRgb(m_Simulation->material(), previewR, previewG, previewB);
+            drawShapePreview(
                 m_Simulation->pixelData(),
                 m_Simulation->width(),
                 m_Simulation->height(),
-                *m_Simulation,
-                m_Fps,
+                m_CamX,
+                m_CamY,
                 m_Zoom,
-                m_Tool,
+                m_ShapeX0,
+                m_ShapeY0,
+                m_ShapeX1,
+                m_ShapeY1,
                 m_Form,
-                m_Style
+                m_Style,
+                m_Simulation->brushRadius(),
+                previewR,
+                previewG,
+                previewB
             );
-            const float panel = panelU();
-            m_Render->draw(
-                std::span<const uint8_t>(m_Simulation->pixels(), m_Simulation->pixelBytes()),
-                hudWidth(),
-                toolbarHeight(),
-                1.f,
-                (panel + 1.f) * 0.5f,
-                0.5f
-            );
-            refreshTitle(deltaTime, false);
         }
+        drawHud(
+            m_Simulation->pixelData(),
+            m_Simulation->width(),
+            m_Simulation->height(),
+            *m_Simulation,
+            m_Fps,
+            m_Zoom,
+            m_Tool,
+            m_Form,
+            m_Style
+        );
+        m_Render->draw({m_Simulation->pixels(), m_Simulation->pixelBytes()}, hudWidth(), toolbarHeight());
+        refreshTitle(deltaTime, false);
+        return true;
     }
 
 private:
@@ -178,8 +202,10 @@ private:
 
     std::unique_ptr<SDL_Window, WindowDelete> m_Window;
     std::unique_ptr<ParticleSimulator> m_Simulation;
-    std::unique_ptr<Render> m_Render;
-    vk::Extent2D m_WindowPixels;
+    std::unique_ptr<Presenter> m_Render;
+    int m_PixelWidth = 0;
+    int m_PixelHeight = 0;
+    std::chrono::steady_clock::time_point m_LastFrame;
     bool m_Running = true;
     bool m_Painting = false;
     bool m_Erasing = false;
@@ -215,6 +241,10 @@ private:
         return m_Erasing ? Material::Empty : m_Simulation->material();
     }
 
+    void cancelGesture() {
+        m_Painting = m_Erasing = m_LeftDown = m_RightDown = m_Panning = m_Shaping = false;
+    }
+
     struct WindowSpan {
         int width = 1;
         int height = 1;
@@ -236,9 +266,20 @@ private:
         return {std::max(width, 1), std::max(height, 1)};
     }
 
-    float panelU() const {
-        return hudWidth() / float(std::max(m_Simulation->width(), 1));
+#ifdef __EMSCRIPTEN__
+    void syncCanvasSize() {
+        double width = 0;
+        double height = 0;
+        if (emscripten_get_element_css_size("#canvas", &width, &height) != EMSCRIPTEN_RESULT_SUCCESS ||
+            width < 1 || height < 1) return;
+        const auto window = windowSpan();
+        const int nextWidth = int(std::lround(width));
+        const int nextHeight = int(std::lround(height));
+        if (nextWidth != window.width || nextHeight != window.height) {
+            SDL_SetWindowSize(m_Window.get(), nextWidth, nextHeight);
+        }
     }
+#endif
 
     ScreenPoint mapPointer(float x, float y) const {
         const WindowSpan window = windowSpan();
@@ -434,12 +475,16 @@ private:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
                 const int width = std::max(event.window.data1, 0);
                 const int height = std::max(event.window.data2, 0);
-                vk::Extent2D next{static_cast<uint32_t>(width), static_cast<uint32_t>(height)};
-                if (next.width == m_WindowPixels.width && next.height == m_WindowPixels.height) break;
-                m_WindowPixels = next;
-                m_Render->resize(m_WindowPixels);
+                if (width == m_PixelWidth && height == m_PixelHeight) break;
+                m_Render->resize(width, height);
+                m_PixelWidth = width;
+                m_PixelHeight = height;
                 break;
             }
+            case SDL_EVENT_WINDOW_HIDDEN:
+            case SDL_EVENT_WINDOW_FOCUS_LOST:
+                cancelGesture();
+                break;
             case SDL_EVENT_KEY_DOWN: {
                 if (event.key.repeat) break;
                 if (const std::optional<Material> selected = materialFromKey(event.key.key)) {
@@ -598,12 +643,37 @@ int main(int argc, char* argv[]) {
 #if defined(__APPLE__)
     setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", 1);
 #endif
-    setup_logger();
     try {
+        setup_logger();
+#ifdef __EMSCRIPTEN__
+        auto app = std::make_unique<Application>();
+        emscripten_set_main_loop_arg([](void* data) {
+            auto* application = static_cast<Application*>(data);
+            static bool firstFrame = true;
+            try {
+                if (application->tick()) {
+                    if (firstFrame) webStatus("");
+                    firstFrame = false;
+                    return;
+                }
+                webStatus("模拟已退出。刷新页面可重新开始。");
+            } catch (const std::exception& error) {
+                SPDLOG_ERROR("{}", error.what());
+                webStatus(error.what());
+            }
+            emscripten_cancel_main_loop();
+            delete application;
+        }, app.get(), 0, false);
+        app.release();
+#else
         Application app;
-        app.run();
+        while (app.tick()) {}
+#endif
     } catch (const std::exception& error) {
         SPDLOG_ERROR("{}", error.what());
+#ifdef __EMSCRIPTEN__
+        webStatus(error.what());
+#endif
         return 1;
     }
     return 0;
