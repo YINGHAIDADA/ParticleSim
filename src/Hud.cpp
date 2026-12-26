@@ -16,6 +16,9 @@ constexpr int kListTop = 8;
 constexpr int kToolbarHeight = 22;
 constexpr int kButtonHeight = 18;
 constexpr int kButtonY = 2;
+constexpr int kZoomButtonWidth = 24;
+constexpr int kZoomLabelWidth = 28;
+constexpr int kToolbarRightMargin = 6;
 
 constexpr Material kPalette[] = {
     Material::Sand,
@@ -77,9 +80,13 @@ constexpr uint8_t kGlyphs[][7] = {
 };
 
 constexpr uint8_t kSlash[7] = {0x01, 0x02, 0x04, 0x04, 0x08, 0x08, 0x10};
+constexpr uint8_t kMinus[7] = {0, 0, 0, 0x1F, 0, 0, 0};
+constexpr uint8_t kPlus[7] = {0, 0x04, 0x04, 0x1F, 0x04, 0x04, 0};
 
 const uint8_t* glyphRows(char letter) {
     if (letter == '/') return kSlash;
+    if (letter == '-') return kMinus;
+    if (letter == '+') return kPlus;
     if (letter >= 'a' && letter <= 'z') letter = static_cast<char>(letter - 32);
     if (letter >= '0' && letter <= '9') return kGlyphs[letter - '0'];
     if (letter >= 'A' && letter <= 'Z') return kGlyphs[10 + letter - 'A'];
@@ -104,7 +111,7 @@ void fillRect(uint8_t* pixels, int width, int height, int x, int y, int w, int h
     }
 }
 
-void drawGlyph(uint8_t* pixels, int width, int height, int x, int y, char letter) {
+void drawGlyph(uint8_t* pixels, int width, int height, int x, int y, char letter, uint8_t tone = 235) {
     const uint8_t* rows = glyphRows(letter);
     if (!rows) return;
     for (int row = 0; row < 7; ++row) {
@@ -115,15 +122,15 @@ void drawGlyph(uint8_t* pixels, int width, int height, int x, int y, char letter
             const int px = x + col;
             if (px < 0 || px >= width) continue;
             uint8_t* pixel = pixels + (static_cast<size_t>(py) * static_cast<size_t>(width) + static_cast<size_t>(px)) * 4;
-            pixel[0] = pixel[1] = pixel[2] = 235;
+            pixel[0] = pixel[1] = pixel[2] = tone;
             pixel[3] = 255;
         }
     }
 }
 
-void drawText(uint8_t* pixels, int width, int height, int x, int y, const char* text) {
+void drawText(uint8_t* pixels, int width, int height, int x, int y, const char* text, uint8_t tone = 235) {
     for (int i = 0; text[i] != '\0'; ++i) {
-        drawGlyph(pixels, width, height, x, y, text[i]);
+        drawGlyph(pixels, width, height, x, y, text[i], tone);
         x += 6;
     }
 }
@@ -252,24 +259,36 @@ int placeButton(BarButton* buttons, int count, int x, ToolbarHit hit, const char
     return x + width + 4;
 }
 
-int toolbarButtons(BarButton* buttons) {
+int placeTools(BarButton* buttons, int& count, bool compact) {
+    count = 0;
     int x = kPanelWidth + 6;
-    int count = 0;
     x = placeButton(buttons, count++, x, ToolbarHit::Brush, "DRAW");
     x = placeButton(buttons, count++, x, ToolbarHit::Hand, "HAND");
     x = placeButton(buttons, count++, x, ToolbarHit::Shape, "SHAPE");
-    x += 8;
-    x = placeButton(buttons, count++, x, ToolbarHit::Rect, "RECT");
-    x = placeButton(buttons, count++, x, ToolbarHit::Circle, "CIRCLE");
-    x += 8;
-    x = placeButton(buttons, count++, x, ToolbarHit::Solid, "FILL");
-    placeButton(buttons, count++, x, ToolbarHit::Stroke, "STROKE");
+    if (!compact) x += 8;
+    x = placeButton(buttons, count++, x, ToolbarHit::Rect, compact ? "R" : "RECT");
+    x = placeButton(buttons, count++, x, ToolbarHit::Circle, compact ? "O" : "CIRCLE");
+    if (!compact) x += 8;
+    x = placeButton(buttons, count++, x, ToolbarHit::Solid, compact ? "F" : "FILL");
+    return placeButton(buttons, count++, x, ToolbarHit::Stroke, compact ? "S" : "STROKE");
+}
+
+int toolbarButtons(BarButton* buttons, int width) {
+    int count = 0;
+    int x = placeTools(buttons, count, false);
+    const int zoomX = width - kToolbarRightMargin - 2 * kZoomButtonWidth - kZoomLabelWidth;
+    if (zoomX < x) x = placeTools(buttons, count, true);
+    if (zoomX >= x) {
+        buttons[count++] = {zoomX, kButtonY, kZoomButtonWidth, kButtonHeight, ToolbarHit::ZoomOut, "-"};
+        buttons[count++] = {zoomX + kZoomButtonWidth + kZoomLabelWidth, kButtonY,
+            kZoomButtonWidth, kButtonHeight, ToolbarHit::ZoomIn, "+"};
+    }
     return count;
 }
 
-enum class ButtonTone : uint8_t { Idle, Armed, Active };
+enum class ButtonTone : uint8_t { Idle, Armed, Active, Disabled };
 
-ButtonTone buttonTone(const BarButton& button, CanvasTool tool, ShapeForm form, ShapeStyle style) {
+ButtonTone buttonTone(const BarButton& button, CanvasTool tool, ShapeForm form, ShapeStyle style, float zoom) {
     switch (button.hit) {
     case ToolbarHit::Brush:
         return tool == CanvasTool::Brush ? ButtonTone::Active : ButtonTone::Idle;
@@ -277,6 +296,11 @@ ButtonTone buttonTone(const BarButton& button, CanvasTool tool, ShapeForm form, 
         return tool == CanvasTool::Hand ? ButtonTone::Active : ButtonTone::Idle;
     case ToolbarHit::Shape:
         return tool == CanvasTool::Shape ? ButtonTone::Active : ButtonTone::Idle;
+    case ToolbarHit::ZoomOut:
+    case ToolbarHit::ZoomIn: {
+        const int direction = button.hit == ToolbarHit::ZoomIn ? 1 : -1;
+        return stepZoom(zoom, direction) != zoom ? ButtonTone::Armed : ButtonTone::Disabled;
+    }
     case ToolbarHit::Rect:
     case ToolbarHit::Circle: {
         const bool armed = (button.hit == ToolbarHit::Rect && form == ShapeForm::Rect) ||
@@ -313,6 +337,11 @@ void toneColor(ButtonTone tone, uint8_t& r, uint8_t& g, uint8_t& b) {
         g = 64;
         b = 96;
         return;
+    case ButtonTone::Disabled:
+        r = 24;
+        g = 24;
+        b = 28;
+        return;
     }
     const ButtonTone unhandled = tone;
     throw std::logic_error("unhandled button tone " + std::to_string(int(unhandled)));
@@ -328,10 +357,10 @@ std::optional<Material> hudMaterialAt(int x, int y) {
     return kPalette[row];
 }
 
-std::optional<ToolbarHit> toolbarAt(int x, int y) {
-    if (x < kPanelWidth || y < 0 || y >= kToolbarHeight) return std::nullopt;
-    BarButton buttons[8];
-    const int count = toolbarButtons(buttons);
+std::optional<ToolbarHit> toolbarAt(int x, int y, int width) {
+    if (x < kPanelWidth || x >= width || y < 0 || y >= kToolbarHeight) return std::nullopt;
+    BarButton buttons[9];
+    const int count = toolbarButtons(buttons, width);
     for (int i = 0; i < count; ++i) {
         const BarButton& button = buttons[i];
         if (x >= button.x && x < button.x + button.w && y >= button.y && y < button.y + button.h) {
@@ -444,25 +473,32 @@ void drawHud(
     fillRect(pixels, width, height, 0, 0, kPanelWidth, height, 16, 16, 18, 255);
     fillRect(pixels, width, height, kPanelWidth, 0, width - kPanelWidth, kToolbarHeight, 16, 16, 18, 255);
 
-    BarButton buttons[8];
-    const int count = toolbarButtons(buttons);
+    BarButton buttons[9];
+    const int count = toolbarButtons(buttons, width);
     for (int i = 0; i < count; ++i) {
         const BarButton& button = buttons[i];
         uint8_t r = 0;
         uint8_t g = 0;
         uint8_t b = 0;
-        toneColor(buttonTone(button, tool, form, style), r, g, b);
+        const ButtonTone tone = buttonTone(button, tool, form, style, zoom);
+        toneColor(tone, r, g, b);
         fillRect(pixels, width, height, button.x, button.y, button.w, button.h, r, g, b, 255);
         const int chars = int(std::strlen(button.label));
         const int textW = chars * 6 - 1;
-        drawText(pixels, width, height, button.x + std::max((button.w - textW) / 2, 2), button.y + 5, button.label);
+        drawText(pixels, width, height, button.x + std::max((button.w - textW) / 2, 2), button.y + 5,
+                 button.label, tone == ButtonTone::Disabled ? 92 : 235);
     }
 
     char zoomText[8];
     formatZoom(zoom, zoomText, int(sizeof(zoomText)));
-    const int zoomChars = int(std::strlen(zoomText));
-    const int zoomW = std::max(zoomChars * 6 - 1, 0);
-    drawText(pixels, width, height, width - zoomW - 8, kButtonY + 5, zoomText);
+    const int zoomW = int(std::strlen(zoomText)) * 6 - 1;
+    if (buttons[count - 1].hit == ToolbarHit::ZoomIn) {
+        const int labelX = buttons[count - 1].x - kZoomLabelWidth;
+        drawText(pixels, width, height, labelX + (kZoomLabelWidth - zoomW) / 2, kButtonY + 5, zoomText);
+    } else if (const int labelX = width - kToolbarRightMargin - zoomW;
+               labelX >= buttons[count - 1].x + buttons[count - 1].w + 4) {
+        drawText(pixels, width, height, labelX, kButtonY + 5, zoomText);
+    }
 
     for (int i = 0; i < static_cast<int>(std::size(kPalette)); ++i) {
         const int y = kListTop + i * kRowHeight;

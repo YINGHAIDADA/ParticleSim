@@ -150,8 +150,7 @@ public:
         m_Simulation->update(deltaTime);
         int simX = 0;
         int simY = 0;
-        if (m_Tool == CanvasTool::Brush && m_Painting && simPixel(m_PointerX, m_PointerY, simX, simY) &&
-            !overHud(m_PointerX, m_PointerY)) {
+        if (m_Tool == CanvasTool::Brush && m_Painting && simPixel(m_PointerX, m_PointerY, simX, simY)) {
             m_Simulation->paint(simX, simY, m_Simulation->brushRadius(), brushMaterial());
         }
         m_Simulation->setView(m_CamX, m_CamY, m_Zoom);
@@ -327,13 +326,6 @@ private:
         ty = std::clamp(int(y / float(window.height) * m_Simulation->height()), 0, m_Simulation->height() - 1);
     }
 
-    bool overHud(float x, float y) const {
-        int tx = 0;
-        int ty = 0;
-        hudPixel(x, y, tx, ty);
-        return hudMaterialAt(tx, ty).has_value() || toolbarAt(tx, ty).has_value();
-    }
-
     bool simPixel(float x, float y, int& simX, int& simY) const {
         const ScreenPoint point = mapPointer(x, y);
         if (!point.onCanvas) return false;
@@ -399,6 +391,13 @@ private:
         case ToolbarHit::Stroke:
             m_Style = ShapeStyle::Stroke;
             setTool(CanvasTool::Shape);
+            refreshTitle(0.f, true);
+            break;
+        case ToolbarHit::ZoomOut:
+        case ToolbarHit::ZoomIn:
+            // Leaving the camera coordinates unchanged anchors zoom at the canvas center.
+            cancelGesture();
+            m_Zoom = stepZoom(m_Zoom, hit == ToolbarHit::ZoomIn ? 1 : -1);
             refreshTitle(0.f, true);
             break;
         default: {
@@ -555,8 +554,11 @@ private:
                     int hudX = 0;
                     int hudY = 0;
                     hudPixel(m_PointerX, m_PointerY, hudX, hudY);
-                    if (const std::optional<ToolbarHit> hit = toolbarAt(hudX, hudY)) {
-                        selectToolbar(*hit);
+                    if (const auto hit = toolbarAt(hudX, hudY, m_Simulation->width())) {
+                        if (event.button.button == SDL_BUTTON_LEFT ||
+                            (*hit != ToolbarHit::ZoomOut && *hit != ToolbarHit::ZoomIn)) {
+                            selectToolbar(*hit);
+                        }
                         break;
                     }
                     if (const std::optional<Material> picked = hudMaterialAt(hudX, hudY)) {

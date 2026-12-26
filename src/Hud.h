@@ -7,7 +7,7 @@
 
 enum class CanvasTool : uint8_t { Brush, Hand, Shape };
 
-enum class ToolbarHit : uint8_t { Brush, Hand, Shape, Rect, Circle, Solid, Stroke };
+enum class ToolbarHit : uint8_t { Brush, Hand, Shape, Rect, Circle, Solid, Stroke, ZoomOut, ZoomIn };
 
 int hudWidth();
 int toolbarHeight();
@@ -29,7 +29,7 @@ bool canvasToWorld(const CanvasGrid& grid, int cx, int cy, int& worldX, int& wor
 void cameraForCell(const CanvasGrid& grid, int cx, int cy, int worldX, int worldY, float& centerX, float& centerY);
 void formatZoom(float zoom, char* text, int size);
 std::optional<Material> hudMaterialAt(int x, int y);
-std::optional<ToolbarHit> toolbarAt(int x, int y);
+std::optional<ToolbarHit> toolbarAt(int x, int y, int width);
 bool shapeContains(int x, int y, int x0, int y0, int x1, int y1, ShapeForm form, ShapeStyle style, int stroke);
 const uint8_t* hudGlyphRows(char letter);
 
