@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <cstdint>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "Export.h"
 #include "Hud.h"
 #include "ParticleSim.h"
 #include "logger.h"
@@ -40,6 +42,25 @@ EM_JS(void, webSyncPersistentFilesystem, (), {
     FS.syncfs(false, function (err) {
         if (err) console.error('ParticleSim: IndexedDB sync failed', err);
     });
+});
+EM_JS(int, webDownloadFile, (const char* name, const uint8_t* data, int size), {
+    if (typeof Module['particleSimDownload'] !== 'function') return 0;
+    try {
+        Module['particleSimDownload'](UTF8ToString(name), HEAPU8.slice(data, data + size));
+        return 1;
+    } catch (err) {
+        console.error('ParticleSim: download failed', err);
+        return 0;
+    }
+});
+EM_JS(bool, webStartWebmRecording, (), {
+    return typeof Module['particleSimStartWebm'] === 'function' && Module['particleSimStartWebm']();
+});
+EM_JS(void, webStopWebmRecording, (), {
+    if (typeof Module['particleSimStopWebm'] === 'function') Module['particleSimStopWebm']();
+});
+EM_JS(int, webWebmResult, (), {
+    return Module['_webmResult'] | 0;  // 0 = pending, 1 = download triggered, 2 = nothing recorded
 });
 #endif
 
@@ -130,11 +151,13 @@ public:
 
 #ifdef __EMSCRIPTEN__
         // /data is an IDBFS mount prepared by web/shell.html, so quick saves survive a reload.
+        m_ExportDir = "/data/";
         m_SavePath = "/data/quick.psim";
 #else
         char* prefPath = SDL_GetPrefPath("ParticleSim", "ParticleSim");
         if (prefPath != nullptr) {
-            m_SavePath = std::string(prefPath) + "quick.psim";
+            m_ExportDir = prefPath;
+            m_SavePath = m_ExportDir + "quick.psim";
             SDL_free(prefPath);
         } else {
             m_SavePath = "particlesim_quick.psim";
@@ -142,7 +165,7 @@ public:
 #endif
 
         SPDLOG_INFO(
-            "左键绘制，右键擦除，H 手型，B 画笔，S 形状，R 重置视角，1-0/P/M/E 切换材料，空格暂停，N 单步，,/. 调速，F3 性能面板，F5/F9 快速存读档，Ctrl+Z/Ctrl+Y 撤销重做，C 清空"
+            "左键绘制，右键擦除，H 手型，B 画笔，S 形状，R 重置视角，1-0/P/M/E 切换材料，空格暂停，N 单步，,/. 调速，F3 性能面板，F5/F9 快速存读档，Ctrl+Z/Ctrl+Y 撤销重做，C 清空，F6 导出 PNG，F7 录制/保存 GIF，F8 录制/保存 WebM"
         );
         refreshTitle(0.f, true);
         m_LastFrame = std::chrono::steady_clock::now();
@@ -170,6 +193,12 @@ public:
 #ifdef __EMSCRIPTEN__
         if (!webCanvasFocused()) cancelGesture();
 #endif
+        if (m_GifRecording || m_WebmRecording) m_RecordSeconds += deltaTime;
+        else m_RecordSeconds = 0.f;
+        if (m_ToastRemaining > 0.f) m_ToastRemaining = std::max(0.f, m_ToastRemaining - deltaTime);
+#ifdef __EMSCRIPTEN__
+        pollWebmDownload();
+#endif
         const bool stepped = m_Simulation->update(deltaTime);
         int simX = 0;
         int simY = 0;
@@ -184,10 +213,14 @@ public:
         const bool viewChanged = previousViewX != m_Simulation->viewX() ||
             previousViewY != m_Simulation->viewY() ||
             previousViewZoom != m_Simulation->viewZoom();
-        if (stepped || viewChanged || m_SceneDirty || m_Shaping || m_WasShaping) {
+        const bool published = stepped || viewChanged || m_SceneDirty || m_Shaping || m_WasShaping;
+        if (published) {
             m_Simulation->publish();
             m_SceneDirty = false;
         }
+        // Capture export frames here: the pixel buffer holds the clean world now; the shape
+        // preview and HUD overlays are drawn over it right below.
+        handleExportFrames(published);
         m_WasShaping = m_Shaping;
         if (m_Shaping) {
             uint8_t previewR = 180;
@@ -225,6 +258,13 @@ public:
             m_Style,
             m_ShowPerf
         );
+        // Recording badge and transient toasts sit on top of the HUD (presentation only).
+        if (m_GifRecording || m_WebmRecording) {
+            drawRecordingIndicator(m_Simulation->pixelData(), m_Simulation->width(), m_Simulation->height(), m_RecordSeconds);
+        }
+        if (m_ToastRemaining > 0.f) {
+            drawToast(m_Simulation->pixelData(), m_Simulation->width(), m_Simulation->height(), m_Toast.c_str(), m_ToastError);
+        }
         m_Render->draw({m_Simulation->pixels(), m_Simulation->pixelBytes()}, hudWidth(), toolbarHeight());
         refreshTitle(deltaTime, false);
         return true;
@@ -275,6 +315,25 @@ private:
     bool m_ShowPerf = false;
     std::string m_Notice;
     std::string m_SavePath;
+    std::string m_ExportDir;
+    bool m_ExportPngRequested = false;
+    bool m_GifRecording = false;
+    std::unique_ptr<psim::GifEncoder> m_Gif;
+    bool m_WebmRecording = false;
+    bool m_WebmNative = false;
+    bool m_WebmFinishing = false;
+    float m_RecordSeconds = 0.f;
+    std::string m_Toast;
+    float m_ToastRemaining = 0.f;
+    bool m_ToastError = false;
+    static constexpr float kToastSeconds = 2.8f;
+    std::ofstream m_WebmRaw;
+    std::string m_WebmRawPath;
+    int m_WebmFrames = 0;
+    uint32_t m_RecordLastFrame = 0;
+    static constexpr int kExportFps = 10;
+    static constexpr int kExportFrameStep = 6;  // 60 Hz fixed step / 6 = 10 captured frames per second
+    static constexpr int kExportFrameDelayCs = 10;
     std::vector<std::vector<uint8_t>> m_Undo;
     std::vector<std::vector<uint8_t>> m_Redo;
     static constexpr size_t kHistoryLimit = 32;
@@ -287,6 +346,30 @@ private:
         m_Notice = text != nullptr ? text : "";
         refreshTitle(0.f, true);
     }
+
+    // On-canvas message for a few seconds: export results and recording state changes.
+    void showToast(std::string text, bool isError = false) {
+        m_Toast = std::move(text);
+        m_ToastRemaining = kToastSeconds;
+        m_ToastError = isError;
+    }
+
+#ifdef __EMSCRIPTEN__
+    // MediaRecorder stops asynchronously; pick up its result on the following ticks.
+    void pollWebmDownload() {
+        if (!m_WebmFinishing) return;
+        const int result = webWebmResult();
+        if (result == 0) return;
+        m_WebmFinishing = false;
+        if (result == 1) {
+            setNotice("exported particlesim.webm");
+            showToast("WEBM SAVED");
+        } else {
+            setNotice("webm empty");
+            showToast("WEBM EMPTY - NOTHING SAVED", true);
+        }
+    }
+#endif
 
     void pruneUndo() {
         while (m_Undo.size() > kHistoryLimit) m_Undo.erase(m_Undo.begin());
@@ -376,6 +459,254 @@ private:
         syncAfterRestore();
         SPDLOG_INFO("quick load <- {}", m_SavePath);
         setNotice("loaded");
+    }
+
+    // ------------------------------------------------------------- exporting
+
+    struct ExportFrame {
+        std::vector<uint8_t> rgba;
+        int width = 0;
+        int height = 0;
+    };
+
+    // Canvas region of the published buffer (everything except the HUD strip and toolbar).
+    ExportFrame captureCanvas() const {
+        const int texW = m_Simulation->width();
+        const int texH = m_Simulation->height();
+        const int hud = hudWidth();
+        const int bar = toolbarHeight();
+        ExportFrame frame;
+        frame.width = std::max(texW - hud, 0);
+        frame.height = std::max(texH - bar, 0);
+        frame.rgba.resize(size_t(frame.width) * size_t(frame.height) * 4);
+        const uint8_t* src = m_Simulation->pixels();
+        for (int y = 0; y < frame.height; ++y) {
+            std::memcpy(
+                frame.rgba.data() + size_t(y) * frame.width * 4,
+                src + (size_t(y + bar) * texW + hud) * 4,
+                size_t(frame.width) * 4
+            );
+        }
+        return frame;
+    }
+
+    bool writeExportFile(const char* name, const std::vector<uint8_t>& bytes) const {
+        if (bytes.empty()) return false;
+#ifdef __EMSCRIPTEN__
+        return webDownloadFile(name, bytes.data(), int(bytes.size())) != 0;
+#else
+        const std::string path = m_ExportDir + name;
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        if (!file) return false;
+        file.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        file.flush();
+        if (file.good()) SPDLOG_INFO("exported {}", path);
+        return file.good();
+#endif
+    }
+
+    void exportPng() {
+        m_Simulation->publish();  // clean world buffer: no HUD, no shape preview
+        const ExportFrame frame = captureCanvas();
+        const std::vector<uint8_t> bytes = psim::encodePng(frame.rgba, frame.width, frame.height);
+        if (bytes.empty()) {
+            setNotice("png failed");
+            showToast("PNG ENCODE FAILED", true);
+        } else if (writeExportFile("particlesim.png", bytes)) {
+            setNotice("exported particlesim.png");
+            showToast("PNG SAVED");
+        } else {
+            setNotice("png save failed");
+            showToast("PNG SAVE FAILED", true);
+        }
+    }
+
+    void toggleGifRecording() {
+        if (m_GifRecording) {
+            stopGifRecording(true);
+            return;
+        }
+        if (m_WebmRecording) {
+            setNotice("recording in progress");
+            showToast("RECORDING IN PROGRESS", true);
+            return;
+        }
+        const int width = m_Simulation->width() - hudWidth();
+        const int height = m_Simulation->height() - toolbarHeight();
+        m_Gif = std::make_unique<psim::GifEncoder>(width, height, kExportFrameDelayCs);
+        if (!m_Gif->valid()) {
+            m_Gif.reset();
+            setNotice("gif failed");
+            showToast("GIF ENCODE FAILED", true);
+            return;
+        }
+        m_GifRecording = true;
+        m_RecordLastFrame = m_Simulation->frame() - kExportFrameStep;
+        setNotice("gif recording: F7 stops");
+        showToast("GIF RECORDING - F7 STOPS");
+    }
+
+    void stopGifRecording(bool save) {
+        if (!m_GifRecording) return;
+        m_GifRecording = false;
+        if (!m_Gif) return;
+        const int frames = m_Gif->frameCount();
+        std::vector<uint8_t> bytes = m_Gif->finish();
+        m_Gif.reset();
+        if (!save) return;
+        if (frames == 0) {
+            setNotice("gif empty");
+            showToast("GIF EMPTY - NOTHING SAVED", true);
+        } else if (writeExportFile("particlesim.gif", bytes)) {
+            setNotice("exported particlesim.gif");
+            showToast("GIF SAVED");
+        } else {
+            setNotice("gif save failed");
+            showToast("GIF SAVE FAILED", true);
+        }
+    }
+
+    void toggleWebmRecording() {
+        if (m_WebmRecording) {
+            stopWebmRecording();
+            return;
+        }
+        if (m_GifRecording) {
+            setNotice("recording in progress");
+            showToast("RECORDING IN PROGRESS", true);
+            return;
+        }
+#ifdef __EMSCRIPTEN__
+        if (!webStartWebmRecording()) {
+            setNotice("webm unsupported");
+            showToast("WEBM UNSUPPORTED BY THIS BROWSER", true);
+            return;
+        }
+        m_WebmRecording = true;
+        m_WebmNative = true;
+        setNotice("webm recording: F8 stops");
+        showToast("WEBM RECORDING - F8 STOPS");
+#else
+        const int probe = std::system(
+#if defined(_WIN32)
+            "ffmpeg -version >NUL 2>&1"
+#else
+            "ffmpeg -version >/dev/null 2>&1"
+#endif
+        );
+        if (probe != 0) {
+            setNotice("webm needs ffmpeg");
+            showToast("WEBM NEEDS FFMPEG", true);
+            return;
+        }
+        m_WebmRawPath = m_ExportDir + "particlesim_webm.raw.tmp";
+        m_WebmRaw.open(m_WebmRawPath, std::ios::binary | std::ios::trunc);
+        if (!m_WebmRaw) {
+            m_WebmRawPath.clear();
+            setNotice("webm open failed");
+            showToast("WEBM OPEN FAILED", true);
+            return;
+        }
+        m_WebmRecording = true;
+        m_WebmNative = false;
+        m_WebmFrames = 0;
+        m_RecordLastFrame = m_Simulation->frame() - kExportFrameStep;
+        setNotice("webm recording: F8 stops");
+        showToast("WEBM RECORDING - F8 STOPS");
+#endif
+    }
+
+    void stopWebmRecording() {
+        if (!m_WebmRecording) return;
+        m_WebmRecording = false;
+#ifdef __EMSCRIPTEN__
+        if (m_WebmNative) {
+            webStopWebmRecording();
+            m_WebmFinishing = true;
+        }
+        m_WebmNative = false;
+        setNotice("webm exporting...");
+        showToast("WEBM EXPORTING...");
+#else
+        m_WebmRaw.close();
+        const int frameW = m_Simulation->width() - hudWidth();
+        const int frameH = m_Simulation->height() - toolbarHeight();
+        const int frames = m_WebmFrames;
+        const std::string outPath = m_ExportDir + "particlesim.webm";
+        const std::string rawPath = m_WebmRawPath;
+        m_WebmRawPath.clear();
+        m_WebmFrames = 0;
+        if (frames <= 0) {
+            if (!rawPath.empty()) std::remove(rawPath.c_str());
+            setNotice("webm empty");
+            showToast("WEBM EMPTY - NOTHING SAVED", true);
+            return;
+        }
+        // VP9 first (smaller), fall back to VP8 for ffmpeg builds without libvpx-vp9.
+        static constexpr const char* kCodecArgs[] = {
+            "-c:v libvpx-vp9 -b:v 0 -crf 34",
+            "-c:v libvpx -b:v 2M -crf 30",
+        };
+        bool encoded = false;
+        for (const char* codecArgs : kCodecArgs) {
+            char command[1400];
+            std::snprintf(
+                command,
+                sizeof(command),
+                "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %dx%d -r %d -i \"%s\" "
+                "-vf \"pad=ceil(iw/2)*2:ceil(ih/2)*2\" %s -pix_fmt yuv420p -an \"%s\"",
+                frameW, frameH, kExportFps, rawPath.c_str(), codecArgs, outPath.c_str()
+            );
+            if (std::system(command) == 0) {
+                encoded = true;
+                break;
+            }
+        }
+        std::remove(rawPath.c_str());
+        if (encoded) {
+            SPDLOG_INFO("exported {}", outPath);
+            setNotice("exported particlesim.webm");
+            showToast("WEBM SAVED");
+        } else {
+            setNotice("webm encode failed");
+            showToast("WEBM ENCODE FAILED", true);
+        }
+#endif
+    }
+
+    // Called every tick right after publish() and before overlays are drawn.
+    void handleExportFrames(bool published) {
+        if (m_ExportPngRequested) {
+            m_ExportPngRequested = false;
+            exportPng();  // forces its own clean publish()
+            published = true;
+        }
+        const bool capturing = m_GifRecording || (m_WebmRecording && !m_WebmNative);
+        if (!capturing) return;
+        const uint32_t frame = m_Simulation->frame();
+        if (frame - m_RecordLastFrame < uint32_t(kExportFrameStep)) return;
+        if (!published) m_Simulation->publish();  // no fresh publish this tick: refresh the clean buffer
+        const ExportFrame image = captureCanvas();
+        m_RecordLastFrame = frame;
+        if (m_GifRecording && m_Gif) {
+            if (!m_Gif->addFrame(image.rgba)) stopGifRecording(true);  // frame budget reached: save what we have
+        } else if (m_WebmRecording && !m_WebmNative) {
+#ifndef __EMSCRIPTEN__
+            std::vector<uint8_t> opaque(image.rgba.size());
+            psim::compositeOverBackground(image.rgba, opaque);
+            m_WebmRaw.write(reinterpret_cast<const char*>(opaque.data()), std::streamsize(opaque.size()));
+            ++m_WebmFrames;
+            if (!m_WebmRaw.good()) {
+                m_WebmRaw.close();
+                m_WebmRecording = false;
+                std::remove(m_WebmRawPath.c_str());
+                m_WebmRawPath.clear();
+                m_WebmFrames = 0;
+                setNotice("webm write failed");
+                showToast("WEBM WRITE FAILED", true);
+            }
+#endif
+        }
     }
 
     void cancelGesture() {
@@ -679,6 +1010,15 @@ private:
                     break;
                 case SDLK_F9:
                     quickLoad();
+                    break;
+                case SDLK_F6:
+                    m_ExportPngRequested = true;
+                    break;
+                case SDLK_F7:
+                    toggleGifRecording();
+                    break;
+                case SDLK_F8:
+                    toggleWebmRecording();
                     break;
                 case SDLK_C:
                     beginAction();

@@ -42,14 +42,14 @@ ctest --test-dir output/headless-debug --output-on-failure
 
 ### 1.1 存档与编辑体验补全
 - [x] 网页版持久化：`/data` 挂载 IDBFS，`F5` 写入 `/data/quick.psim` 后 `FS.syncfs(false)` 落盘到 IndexedDB，启动时 `FS.syncfs(true)` 回填完成才进入 `main()`，刷新后 `F9` 可读回（2026-12-27 完成，见 1.5.4）。
-- [ ] 导出 PNG/GIF/WebM，便于分享作品。
-- [ ] 存档格式 v2：跨字节序/跨编译器稳定（逐字段位打包替代 raw `Cell`），并保留 v1 读取兼容。
+- [x] 导出 PNG/GIF/WebM，便于分享作品。（2026-12-27 完成：`src/Export.h/.cpp` 零依赖编码器——PNG（RGBA 8-bit、stored deflate，保留透明）、GIF89a（6×6×6 色立方 + 40 级灰阶固定调色板、LZW、10 fps、上限 900 帧、NETSCAPE 无限循环）；`F6` 导出 PNG、`F7` 开始/停止 GIF、`F8` 开始/停止 WebM。WebM：网页端用浏览器 `MediaRecorder` 录制 `canvas.captureStream(10)`（含 HUD/泛光，Blob 下载）；桌面端把画布区域 RGBA 原始帧交给系统 `ffmpeg`（优先 libvpx-vp9，失败回退 libvpx/vp8，`pad` 补齐奇数尺寸），无 ffmpeg 时提示 `webm needs ffmpeg`。PNG/GIF 在桌面写入 `SDL_GetPrefPath` 下的 `particlesim.{png,gif}`，网页端以 Blob 下载同名文件。单测：PNG 分块 CRC/Adler 与像素往返、GIF LZW 往返两帧（含半透明合成与调色板）、帧上限；已在无头 Chrome 实测 F6/F7/F8 下载并用 ffmpeg 解码校验 511×402 PNG、23 帧 GIF、VP9 WebM。后续补充：录制期间画布右上角绘制闪烁红点 + `REC` 徽标（约 1 Hz 亮 0.65 s）；开始录制、停止保存成功/失败、空录制、缺少 ffmpeg 等情况在画布顶部弹出约 2.8 s 的 toast（成功绿色、失败红色）并同步标题栏；网页版 WebM 停止后轮询 MediaRecorder `onstop` 的结果（`Module._webmResult`），下载触发后 toast 由 `WEBM EXPORTING...` 切换为 `WEBM SAVED`；toast/徽标只画在展示层，不进入 PNG/GIF/桌面 WebM 帧。）
+- [x] 存档格式 v2：跨字节序/跨编译器稳定（逐字段位打包替代 raw `Cell`），并保留 v1 读取兼容。（2026-12-27 完成：`PSIM` v2 头字段全部小端显式写出；每个 `Cell` 按字段位打包为 7 字节 55 bit（id 5 / shade 8 / life 8 / heat 8 / charge 8 / updated 1 / oilFlame 1 / waterSoak 4 / oilSoak 4 / burn 8），RLE 长度改为 LEB128 变长，保留位必须为 0、材料 ID 越界即拒绝；区块只序列化持久调度位（awake/woken/hasCharge），临时脏/躁动位不入档。`loadState` 同时接受 v1（raw 8 字节 `Cell` + u16 长度）与 v2，读取旧档后保存自动写成 v2。单测：`save format v2 golden`（样本世界 1406 字节、FNV-1a 64 = `0x8AA94D5BA95DE36F`）、`legacy v1 fixture loads`（内嵌 1658 字节 v1 样本：计数/帧号/速度/视角一致，升级后的 v2 字节与直接保存逐字节相等）、`save v2 rejects malformed cells`（保留位、零长度游程、非法材料 ID 均拒绝且不破坏当前世界）。）
 
 ### 1.2 数据驱动材料表
 - [x] 第一步：把溶解性、爆炸抛射类型、区块唤醒策略、寿命曲线类型收敛进 `MaterialInfo` 表；`flungByBlast` / `dissolves` / `usesLife` / `lifeFor` / `keepsAwake` 不再各自维护一份材料清单。
-- [ ] 后续：把可燃性、导电率、相变阈值、比热等继续并入材料表，并把 `react()` 的按材料分支改为处理器注册表；新增材料时只改表与一个处理器。
-- [ ] 把 `react()` 按材料拆成独立处理器，减少单函数 400 行的认知负担。
-- [ ] 为材料表本身加一致性测试（每个 `Material` 恰好一条定义，行为标记与移动方式匹配）。
+- [x] 后续：把可燃性、导电率、相变阈值、比热等继续并入材料表，并把 `react()` 的按材料分支改为处理器注册表；新增材料时只改表与一个处理器。（2026-12-27 完成，见 1.5.1–1.5.2：`ignite` / `conductivity` / `meltAt` / `freezeAt` / `boilAt` / `specificHeat` / `dissolvesInto` 已入表，`kReactHandlers` 为处理器注册表；`freezeAt` 预留未用，少量局部阈值如金属引火药 135、析盐盐度 25、淬裂水温 40 仍为具名常量。）
+- [x] 把 `react()` 按材料拆成独立处理器，减少单函数 400 行的认知负担。（2026-12-27 完成，见 1.5.2：`reactPrelude()` + `ReactHandlers::*`，`react()` 6 行。）
+- [x] 为材料表本身加一致性测试（每个 `Material` 恰好一条定义，行为标记与移动方式匹配）。（2026-12-27 完成，见 1.5.3：`material table consistency`、`react handlers cover every material`。）
 
 ### 1.3 模拟深度
 - [ ] 统一温度场：用逐格热扩散替代 `nearestHeat` 邻域探测，支持金属熔化、冰↔水↔蒸汽、玻璃窑炉温区。
@@ -120,6 +120,7 @@ ctest --test-dir output/headless-debug --output-on-failure
 
 - 网页版未在本机验证（当前环境未安装 Emscripten SDK）；本轮所有 CMake 改动在 Windows MinGW 桌面配置下验证，测试与核心库与平台无关。
   - 2026-12-27 复核：该限制已过时 —— 本机 macOS 已有 `emsdk`（`emcc 4.0.8`，位于 `~/dev/emsdk`），且 `output/web-release/` 下存在 `ParticleSim.{html,js,wasm}` 构建产物，1.5.4–1.5.6 可直接在本机验证与构建。
-- 网页版 `F5/F9` 现在写入 IDBFS（`/data/quick.psim`，IndexedDB），刷新后仍在；无痕/禁用 IndexedDB 时退回内存文件系统（控制台警告，刷新丢失）。撤销/重做仅在当前会话内有效。
+- 网页版 `F5/F9` 现在写入 IDBFS（`/data/quick.psim`，IndexedDB），刷新后仍在；无痕/禁用 IndexedDB 时退回内存文件系统（控制台警告，刷新丢失）。撤销/重做仅在当前会话内有效，撤销快照始终是 v2 字节。
+- 导出限制：桌面版 WebM 依赖系统 PATH 中的 `ffmpeg`（VP9/VP8 二选一，按可用编码器回退）；网页版 WebM 依赖浏览器 `MediaRecorder`（不支持时提示 `webm unsupported`）。GIF 用固定调色板有损量化、最多 900 帧；PNG 采用未压缩 stored deflate 块，文件体积约为原始 RGBA 大小。PNG/GIF 导出的是世界画布区域（默认窗口 511×402，随启动窗口像素尺寸而定；不含 HUD 与泛光），WebM 网页版录的是整张渲染画布（含 HUD/泛光），二者取景范围不同。
 - 撤销快照按整张世界序列化：极端巨大的世界会占用较多内存（上限 32 份），后续可改为按受影响区块做增量快照。
 - 未引入第三方测试框架，测试程序零外部依赖，直接以退出码 0/1 接入 CTest。

@@ -4,7 +4,9 @@
 //        or run particlesim_tests directly.
 
 #include "ParticleSim.h"
+#include "Export.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -438,6 +440,568 @@ void testInvariantsForEveryMaterial() {
     }
 }
 
+
+// ------------------------------------------------------------------ export encoders
+
+uint32_t testCrc32(const uint8_t* data, size_t size) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit) crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+uint32_t testBe32(const uint8_t* p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+uint64_t testFnv1a64(const std::vector<uint8_t>& bytes) {
+    uint64_t hash = 14695981039346656037ull;
+    for (const uint8_t byte : bytes) {
+        hash ^= byte;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+void testPngExport() {
+    const int w = 7;
+    const int h = 3;
+    std::vector<uint8_t> rgba(size_t(w) * h * 4);
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        const int cell = int(i / 4);
+        rgba[i + 0] = uint8_t(cell * 9);
+        rgba[i + 1] = uint8_t(255 - cell * 7);
+        rgba[i + 2] = uint8_t((cell * 37) & 0xFF);
+        rgba[i + 3] = uint8_t((cell % 5 == 0) ? 0 : (cell % 5 == 1 ? 255 : 128));
+    }
+    const std::vector<uint8_t> png = psim::encodePng(rgba, w, h);
+    CHECK(png.size() > 40);
+    static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    CHECK(png.size() >= 8 && std::memcmp(png.data(), kSig, 8) == 0);
+
+    std::vector<uint8_t> idat;
+    bool sawIhdr = false;
+    bool sawIend = false;
+    bool crcOk = true;
+    bool structureOk = true;
+    size_t pos = 8;
+    while (pos + 12 <= png.size()) {
+        const uint32_t len = testBe32(png.data() + pos);
+        const uint8_t* type = png.data() + pos + 4;
+        if (pos + 12 + size_t(len) > png.size()) { structureOk = false; break; }
+        const uint32_t stored = testBe32(png.data() + pos + 8 + len);
+        if (testCrc32(png.data() + pos + 4, size_t(len) + 4) != stored) crcOk = false;
+        if (std::memcmp(type, "IHDR", 4) == 0) {
+            const uint8_t* d = png.data() + pos + 8;
+            sawIhdr = len == 13 && testBe32(d) == uint32_t(w) && testBe32(d + 4) == uint32_t(h) &&
+                d[8] == 8 && d[9] == 6 && d[10] == 0 && d[11] == 0 && d[12] == 0;
+        } else if (std::memcmp(type, "IDAT", 4) == 0) {
+            idat.insert(idat.end(), png.begin() + std::ptrdiff_t(pos + 8), png.begin() + std::ptrdiff_t(pos + 8 + len));
+        } else if (std::memcmp(type, "IEND", 4) == 0) {
+            sawIend = len == 0;
+        }
+        pos += 12 + size_t(len);
+    }
+    CHECK(structureOk && sawIhdr && sawIend && crcOk);
+    CHECK(pos == png.size());
+
+    // Inflate the stored-block zlib stream and compare scanlines with the source RGBA.
+    std::vector<uint8_t> raw;
+    bool zlibOk = idat.size() >= 6 && idat[0] == 0x78 && (((uint32_t(idat[0]) << 8) | idat[1]) % 31) == 0;
+    size_t z = 2;
+    while (zlibOk) {
+        if (z + 5 > idat.size()) { zlibOk = false; break; }
+        const uint8_t header = idat[z++];
+        if ((header >> 1) != 0) { zlibOk = false; break; }  // encoder emits stored blocks only
+        const uint16_t len = uint16_t(idat[z] | (idat[z + 1] << 8));
+        const uint16_t nlen = uint16_t(idat[z + 2] | (idat[z + 3] << 8));
+        z += 4;
+        if (uint16_t(~len) != nlen || z + len > idat.size()) { zlibOk = false; break; }
+        raw.insert(raw.end(), idat.begin() + std::ptrdiff_t(z), idat.begin() + std::ptrdiff_t(z + len));
+        z += len;
+        if ((header & 1u) != 0) break;
+    }
+    CHECK(zlibOk);
+    const size_t stride = size_t(w) * 4 + 1;
+    CHECK(raw.size() == stride * size_t(h));
+    bool pixelsOk = raw.size() == stride * size_t(h);
+    for (int y = 0; y < h && pixelsOk; ++y) {
+        if (raw[size_t(y) * stride] != 0) { pixelsOk = false; break; }
+        if (std::memcmp(raw.data() + size_t(y) * stride + 1, rgba.data() + size_t(y) * w * 4, size_t(w) * 4) != 0) pixelsOk = false;
+    }
+    CHECK(pixelsOk);
+    uint32_t a = 1;
+    uint32_t b = 0;
+    for (const uint8_t byte : raw) {
+        a = (a + byte) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    CHECK(z + 4 == idat.size() && testBe32(idat.data() + z) == ((b << 16) | a));
+
+    CHECK(psim::encodePng({}, 0, 4).empty());
+    CHECK(psim::encodePng(rgba, w + 1, h).empty());
+}
+
+struct DecodedGif {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> palette;
+    struct Frame {
+        int delay = 0;
+        std::vector<uint8_t> indices;
+    };
+    std::vector<Frame> frames;
+};
+
+bool testLzwDecode(const std::vector<uint8_t>& data, int minCodeSize, std::vector<uint8_t>& out) {
+    const int clear = 1 << minCodeSize;
+    const int end = clear + 1;
+    std::vector<int> prefix(4096, 0);
+    std::vector<uint8_t> suffix(4096, 0);
+    int codeSize = minCodeSize + 1;
+    int next = clear + 2;
+    int prev = -1;
+    size_t bitPos = 0;
+    const auto readCode = [&](int bits) -> int {
+        if (bitPos + size_t(bits) > data.size() * 8) return -1;
+        int value = 0;
+        for (int i = 0; i < bits; ++i) {
+            value |= int((data[bitPos >> 3] >> (bitPos & 7)) & 1u) << i;
+            ++bitPos;
+        }
+        return value;
+    };
+    std::vector<uint8_t> entry;
+    for (;;) {
+        const int code = readCode(codeSize);
+        if (code < 0) return false;
+        if (code == clear) {
+            codeSize = minCodeSize + 1;
+            next = clear + 2;
+            prev = -1;
+            continue;
+        }
+        if (code == end) break;
+        entry.clear();
+        const auto expand = [&](int codeToExpand) -> bool {
+            int guard = 0;
+            while (codeToExpand >= clear + 2) {
+                entry.push_back(suffix[codeToExpand]);
+                codeToExpand = prefix[codeToExpand];
+                if (++guard > 4096) return false;
+            }
+            if (codeToExpand >= clear) return false;
+            entry.push_back(uint8_t(codeToExpand));
+            return true;
+        };
+        bool kwkwk = false;
+        if (code < clear) {
+            entry.push_back(uint8_t(code));
+        } else if (code < next) {
+            if (!expand(code)) return false;
+        } else if (code == next && prev != -1) {
+            if (!expand(prev)) return false;
+            kwkwk = true;
+        } else {
+            return false;
+        }
+        std::reverse(entry.begin(), entry.end());
+        if (kwkwk) entry.push_back(entry.front());  // string(prev) + its first character
+        out.insert(out.end(), entry.begin(), entry.end());
+        if (prev != -1 && next < 4096) {
+            prefix[next] = prev;
+            suffix[next] = entry[0];
+            ++next;
+            if (next == (1 << codeSize) && codeSize < 12) ++codeSize;
+        }
+        prev = code;
+    }
+    return true;
+}
+
+bool testDecodeGif(const std::vector<uint8_t>& bytes, DecodedGif& gif) {
+    if (bytes.size() < 13 || std::memcmp(bytes.data(), "GIF89a", 6) != 0) return false;
+    gif.width = bytes[6] | (bytes[7] << 8);
+    gif.height = bytes[8] | (bytes[9] << 8);
+    const uint8_t packed = bytes[10];
+    if ((packed & 0x80u) == 0) return false;
+    const size_t gctBytes = (size_t(1) << ((packed & 7u) + 1)) * 3;
+    size_t pos = 13;
+    if (pos + gctBytes > bytes.size()) return false;
+    gif.palette.assign(bytes.begin() + std::ptrdiff_t(pos), bytes.begin() + std::ptrdiff_t(pos + gctBytes));
+    pos += gctBytes;
+    int pendingDelay = 0;
+    while (pos < bytes.size()) {
+        const uint8_t block = bytes[pos++];
+        if (block == 0x3B) return pos == bytes.size() && !gif.frames.empty();
+        if (block == 0x21) {
+            if (pos >= bytes.size()) return false;
+            const uint8_t label = bytes[pos++];
+            if (label == 0xF9) {
+                if (pos + 6 > bytes.size() || bytes[pos] != 4 || (bytes[pos + 1] & 1u) != 0) return false;
+                pendingDelay = bytes[pos + 2] | (bytes[pos + 3] << 8);
+                if (bytes[pos + 5] != 0) return false;
+                pos += 6;
+            } else {
+                while (pos < bytes.size()) {
+                    const uint8_t len = bytes[pos++];
+                    if (len == 0) break;
+                    if (pos + len > bytes.size()) return false;
+                    pos += len;
+                }
+            }
+            continue;
+        }
+        if (block == 0x2C) {
+            if (pos + 9 > bytes.size()) return false;
+            const int w = bytes[pos + 4] | (bytes[pos + 5] << 8);
+            const int h = bytes[pos + 6] | (bytes[pos + 7] << 8);
+            if (w != gif.width || h != gif.height || (bytes[pos + 8] & 0x80u) != 0) return false;
+            pos += 9;
+            if (pos >= bytes.size()) return false;
+            const int minCodeSize = bytes[pos++];
+            std::vector<uint8_t> data;
+            while (pos < bytes.size()) {
+                const uint8_t len = bytes[pos++];
+                if (len == 0) break;
+                if (pos + len > bytes.size()) return false;
+                data.insert(data.end(), bytes.begin() + std::ptrdiff_t(pos), bytes.begin() + std::ptrdiff_t(pos + len));
+                pos += len;
+            }
+            DecodedGif::Frame frame;
+            frame.delay = pendingDelay;
+            if (!testLzwDecode(data, minCodeSize, frame.indices)) return false;
+            if (frame.indices.size() != size_t(w) * size_t(h)) return false;
+            gif.frames.push_back(std::move(frame));
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+uint8_t testQuantizeRgba(const uint8_t* p) {
+    static const uint8_t background[3] = {25, 25, 25};
+    const uint32_t alpha = p[3];
+    const uint32_t keep = 255u - alpha;
+    const uint32_t r = (uint32_t(p[0]) * alpha + background[0] * keep + 127u) / 255u;
+    const uint32_t g = (uint32_t(p[1]) * alpha + background[1] * keep + 127u) / 255u;
+    const uint32_t b = (uint32_t(p[2]) * alpha + background[2] * keep + 127u) / 255u;
+    const uint32_t r6 = (r * 5u + 127u) / 255u;
+    const uint32_t g6 = (g * 5u + 127u) / 255u;
+    const uint32_t b6 = (b * 5u + 127u) / 255u;
+    uint8_t index = uint8_t(r6 * 36u + g6 * 6u + b6);
+    const uint32_t high = std::max(r, std::max(g, b));
+    const uint32_t low = std::min(r, std::min(g, b));
+    if (high - low <= 24u) {
+        const uint32_t mean = (r + g + b) / 3u;
+        index = uint8_t(216u + (mean * 39u + 127u) / 255u);
+    }
+    return index;
+}
+
+void testGifExport() {
+    const int w = 20;
+    const int h = 10;
+    std::vector<uint8_t> frame0(size_t(w) * h * 4, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = frame0.data() + (size_t(y) * w + size_t(x)) * 4;
+            if (x % 4 == 0) {
+                p[0] = 219; p[1] = 73; p[2] = 170; p[3] = 255;       // opaque palette colour
+            } else if (x % 4 == 1) {
+                p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 128;          // semi-transparent red
+            } else if (x % 4 == 2) {
+                p[0] = 255; p[1] = 255; p[2] = 255; p[3] = 255;      // pure white
+            } // x % 4 == 3 stays fully transparent (0,0,0,0)
+            (void)y;
+        }
+    }
+    std::vector<uint8_t> expect0(size_t(w) * h);
+    for (size_t i = 0; i < expect0.size(); ++i) expect0[i] = testQuantizeRgba(frame0.data() + i * 4);
+    CHECK(expect0[0] == 153);  // (219,73,170) -> cube (4,1,3) = 204,51,153
+    CHECK(expect0[1] == 108);  // red at 50% over #191919 -> (140,12,12) -> cube (3,0,0)
+    CHECK(expect0[2] == 255);  // pure white -> last grey ramp entry
+    CHECK(expect0[3] == 220);  // transparent -> background (25,25,25) -> grey ramp entry 4 (26,26,26)
+    const std::vector<uint8_t> frame1(size_t(w) * h * 4, 0);  // all transparent
+
+    psim::GifEncoder gif(w, h, 10);
+    CHECK(gif.valid());
+    CHECK(gif.addFrame(frame0));
+    CHECK(gif.addFrame(frame1));
+    CHECK(!gif.addFrame(std::vector<uint8_t>(4, 0)));
+    const std::vector<uint8_t> bytes = gif.finish();
+    CHECK(gif.finished());
+    CHECK(gif.frameCount() == 2);
+    CHECK(gif.finish() == bytes);
+    CHECK(!gif.addFrame(frame0));
+    CHECK(bytes.size() > 800);
+    CHECK(bytes.back() == 0x3B);
+    static constexpr char kLoop[] = "NETSCAPE2.0";
+    CHECK(std::search(bytes.begin(), bytes.end(), kLoop, kLoop + 11) != bytes.end());
+
+    DecodedGif decoded;
+    CHECK(testDecodeGif(bytes, decoded));
+    CHECK(decoded.width == w && decoded.height == h);
+    CHECK(decoded.palette.size() == 768);
+    CHECK(decoded.frames.size() == 2);
+    if (decoded.frames.size() == 2) {
+        CHECK(decoded.frames[0].delay == 10);
+        CHECK(decoded.frames[1].delay == 10);
+        CHECK(decoded.frames[0].indices == expect0);
+        CHECK(decoded.frames[1].indices == std::vector<uint8_t>(size_t(w) * h, expect0[3]));
+    }
+    // Palette spot checks: 3-3-2 levels.
+    CHECK(decoded.palette.size() >= 768);
+    if (decoded.palette.size() >= 768) {
+        CHECK(decoded.palette[153 * 3 + 0] == 204);
+        CHECK(decoded.palette[153 * 3 + 1] == 51);
+        CHECK(decoded.palette[220 * 3 + 0] == 26);
+        CHECK(decoded.palette[220 * 3 + 1] == 26);
+        CHECK(decoded.palette[220 * 3 + 2] == 26);
+        CHECK(decoded.palette[255 * 3 + 0] == 255);
+    }
+
+    // Argument validation and frame cap.
+    psim::GifEncoder bad(0, 4, 10);
+    CHECK(!bad.valid());
+    CHECK(!bad.addFrame({}));
+    psim::GifEncoder tiny(4, 4, 10);
+    const std::vector<uint8_t> tinyFrame(size_t(4) * 4 * 4, 0);
+    int accepted = 0;
+    while (tiny.addFrame(tinyFrame)) ++accepted;
+    CHECK(accepted == psim::GifEncoder::kMaxFrames);
+    CHECK(!tiny.finish().empty());
+}
+
+// ------------------------------------------------------------- save format v2 / v1 compatibility
+
+ParticleSimulator makeSampleSim() {
+    ParticleSimulator sim(96, 64);
+    sim.cancelIntro();
+    sim.clear();
+    sim.setBrushRadius(3);
+    sim.setMaterial(Material::Water);
+    sim.paint(12, 12, 2, Material::Water);
+    sim.paint(24, 12, 2, Material::Salt);
+    sim.paint(36, 12, 2, Material::Metal);
+    sim.paint(48, 12, 2, Material::Lava);
+    sim.paint(60, 12, 2, Material::Oil);
+    sim.paint(72, 12, 2, Material::Wood);
+    sim.paint(84, 12, 2, Material::Sand);
+    sim.setSpeed(2.f);
+    for (int i = 0; i < 20; ++i) sim.stepOnce();
+    sim.setView(0.5f, -0.25f, 1.25f);
+    return sim;
+}
+
+void testSaveFormatV2Golden() {
+    auto sim = makeSampleSim();
+    const std::vector<uint8_t> bytes = sim.saveState();
+    CHECK(bytes.size() > 16);
+    CHECK(std::memcmp(bytes.data(), "PSIM", 4) == 0);
+    CHECK(bytes[4] == 2 && bytes[5] == 0);  // version 2, little endian
+    CHECK(bytes.size() == 1406);
+    CHECK(testFnv1a64(bytes) == 0x8AA94D5BA95DE36Full);  // canonical v2 bytes of the sample world
+}
+
+void testLegacyV1FixtureLoads() {
+    static const char* kFixture = R"PSIMV1(
+5053494d010000006000000040000000
+14000000a73c02750000000000000040
+000000000000003f000080be0000803f
+03000000020000000000000000000000
+0b00000044010000bc010000f9010000
+a10100004e0000004e0000003b020000
+3b020000960000008c0100001e000000
+2a000000b60000008c0100001e000000
+2a000000d60000008c0100001e000000
+2a000000f60000008c0100001e000000
+2a000000160100008c0100001e000000
+2a000000360100008c0100001e000000
+2a000000560100008c0100001e000000
+2a000000760100008c0100001e000000
+2a000000960100008c0100001e000000
+2a000000b60100008c0100001e000000
+2a000000d60100008c0100001e000000
+2a000000000000000000000000000000
+00000000000000000000000000000000
+00000000000000000000000000000000
+00000000000000000000000000000000
+00000000000000000000000000000000
+00000000020000000000000000000000
+038c0200000000000000000100022d00
+00000000000b00000000000000000001
+0003570000000000000b000000000000
+000000010010ed0000000000000b0000
+0000000000000001000b050000000000
+000b00000000000000000001000ab100
+00000000000e00000000000000000001
+00022600000000000001000274000000
+000000010002cc000000000000090000
+00000000000000010003880000000000
+00010003c60000000000000100038700
+00000000000900000000000000000001
+00106d000000000000010010b9000000
+000000010010cf000000000000090000
+0000000000000001000bbf0000000000
+0001000bd800000000000001000b6c00
+00000000000900000000000000000001
+000a1600000000000001000af7000000
+00000001000a620000000000000c0000
+00000000000000010002cf0000000000
+00010002b5000000000000010002a500
+00000000000100020e00000000000001
+0002ab00000000000007000000000000
+000000010003aa000000000000010003
+7b000000000000010003130000000000
+00010003ac000000000000010003d200
+00000000000700000000000000000001
+00104e0000000000000100105a000000
+00000001001057000000000000010010
+b8000000000000010010170000000000
+000700000000000000000001000b9600
+000000000001000ba900000000000001
+000b5300000000000001000b74000000
+00000001000b42000000000000070000
+0000000000000001000aed0000000000
+0001000acd00000000000001000aa200
+000000000001000a2d00000000000001
+000aff0000000000000c000000000000
+0000000100022d000000000000010002
+e8000000000000010002060000000000
+00090000000000000000000100032f00
+0000000000010003a100000000000001
+00035100000000000009000000000000
+00000001001025000000000000010010
+5b000000000000010010f80000000000
+000900000000000000000001000bdb00
+000000000001000bed00000000000001
+000bbc00000000000009000000000000
+00000001000afe00000000000001000a
+e700000000000001000ac40000000000
+000e000000000000000000010002b400
+00000000000b00000000000000000001
+00034e0000000000000b000000000000
+000000010010970000000000000b0000
+0000000000000001000bc50000000000
+000b00000000000000000001000a1d00
+0000000000430c000000000000000001
+00000000000000038802000000000000
+0000010004610000000000000b000000
+0000000000000100013b000000000000
+32000000000000000000010004ff0000
+00000000010004da0000000000000100
+04be0000000000000900000000000000
+00000100014700000000000001000141
+00000000000001000100000000000000
+30000000000000000000010004790000
+00000000010004160000000000000100
+043c000000000000010004f000000000
+0000010004c000000000000007000000
+00000000000001000137000000000000
+01000174000000000000010001ab0000
+00000000010001ff0000000000000100
+01c00000000000003000000000000000
+00000100045d0000000000000100049a
+0000000000000100042d000000000000
+09000000000000000000010001340000
+00000000010001780000000000000100
+01f80000000000003200000000000000
+0000010004130000000000000b000000
+0000000000000100018d000000000000
+6b0c0000000000000000
+)PSIMV1";
+    std::vector<uint8_t> legacy;
+    int hi = -1;
+    for (const char* p = kFixture; *p != '\0'; ++p) {
+        int v = -1;
+        if (*p >= '0' && *p <= '9') v = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') v = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F') v = *p - 'A' + 10;
+        if (v < 0) continue;
+        if (hi < 0) hi = v;
+        else { legacy.push_back(uint8_t((hi << 4) | v)); hi = -1; }
+    }
+    CHECK(hi < 0);
+    CHECK(legacy.size() == 1658);
+    CHECK(legacy[4] == 1 && legacy[5] == 0);  // recorded by the v1 writer
+
+    ParticleSimulator loaded(96, 64);
+    loaded.cancelIntro();
+    loaded.clear();
+    CHECK(loaded.loadState(legacy));
+    CHECK(loaded.frame() == 20);
+    CHECK(loaded.speed() == 2.f);
+    CHECK(loaded.viewX() == 0.5f);
+    CHECK(loaded.viewY() == -0.25f);
+    CHECK(loaded.countMaterial(Material::Sand) == 13);
+    CHECK(loaded.countMaterial(Material::Water) == 13);
+    CHECK(loaded.countMaterial(Material::Salt) == 13);
+    CHECK(loaded.countMaterial(Material::Wood) == 13);
+    CHECK(loaded.countMaterial(Material::Oil) == 13);
+    CHECK(loaded.countMaterial(Material::Lava) == 13);
+    CHECK(loaded.countMaterial(Material::Metal) == 13);
+    std::string why;
+    CHECK(loaded.checkInvariants(&why));
+
+    // Loading the legacy bytes then saving must produce the canonical v2 encoding of
+    // the same world (byte-identical to saving the original simulation directly).
+    const std::vector<uint8_t> upgraded = loaded.saveState();
+    CHECK(upgraded.size() > 16 && upgraded[4] == 2);
+    const std::vector<uint8_t> direct = makeSampleSim().saveState();
+    CHECK(upgraded == direct);
+
+    ParticleSimulator reloaded(96, 64);
+    reloaded.cancelIntro();
+    reloaded.clear();
+    CHECK(reloaded.loadState(upgraded));
+    CHECK(reloaded.saveState() == upgraded);
+    for (int i = 0; i < 30; ++i) reloaded.stepOnce();  // continues simulating from the upgraded state
+    CHECK(reloaded.checkInvariants(&why));
+
+    // v1 corruption is still rejected.
+    std::vector<uint8_t> bad = legacy;
+    bad[4] = 3;
+    CHECK(!loaded.loadState(bad));
+    bad = legacy;
+    bad.pop_back();
+    CHECK(!loaded.loadState(bad));
+}
+
+void testSaveV2RejectsMalformedCells() {
+    auto sim = makeSampleSim();
+    const std::vector<uint8_t> good = sim.saveState();
+    const std::vector<uint8_t> before = sim.saveState();
+    // Header is 360 bytes; first chunk record starts at 360: x(4) y(4) flags(1) varint run...
+    size_t pos = 360;
+    CHECK(good.size() > pos + 12);
+    if (good.size() > pos + 12) {
+        pos += 9;
+        const size_t runStart = pos;
+        while (pos < good.size() && (good[pos] & 0x80u) != 0) ++pos;
+        ++pos;  // end of varint
+        CHECK(pos > runStart && pos + 7 <= good.size());
+        // Bit 55 of the packed cell (top bit of its 7th byte) is reserved and must be zero.
+        std::vector<uint8_t> bad = good;
+        bad[pos + 6] |= 0x80u;
+        CHECK(!sim.loadState(bad));
+        CHECK(sim.saveState() == before);
+        // A zero-length run is malformed.
+        bad = good;
+        bad[runStart] = 0;
+        CHECK(!sim.loadState(bad));
+        CHECK(sim.saveState() == before);
+        // An out-of-range material id in the 5-bit field is rejected.
+        bad = good;
+        bad[pos] = uint8_t((bad[pos] & 0xE0u) | 31u);
+        CHECK(!sim.loadState(bad));
+        CHECK(sim.saveState() == before);
+    }
+}
+
 struct TestCase {
     const char* name;
     void (*fn)();
@@ -448,6 +1012,11 @@ struct TestCase {
 int main() {
     const TestCase tests[] = {
         {"material metadata", testMaterialMetadata},
+        {"png export", testPngExport},
+        {"gif export", testGifExport},
+        {"save format v2 golden", testSaveFormatV2Golden},
+        {"legacy v1 fixture loads", testLegacyV1FixtureLoads},
+        {"save v2 rejects malformed cells", testSaveV2RejectsMalformedCells},
         {"material table consistency", testMaterialTableConsistency},
         {"react handlers cover every material", testReactHandlersCoverEveryMaterial},
         {"gravity and pause", testGravityAndPause},

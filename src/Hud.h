@@ -11,6 +11,11 @@ enum class ToolbarHit : uint8_t { Brush, Hand, Shape, Rect, Circle, Solid, Strok
 
 int hudWidth();
 int toolbarHeight();
+// Blinking red "REC" badge in the top-right corner of the world canvas while a GIF/WebM
+// recording is running. Drawn on top of the HUD only (never captured into GIF frames).
+void drawRecordingIndicator(uint8_t* pixels, int width, int height, float recordingSeconds);
+// Transient on-canvas message (export results, recording state changes). `isError` tints it red.
+void drawToast(uint8_t* pixels, int width, int height, const char* text, bool isError = false);
 
 struct CanvasGrid {
     int pixelsPerCell = 1;

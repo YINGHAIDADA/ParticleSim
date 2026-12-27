@@ -552,3 +552,35 @@ void drawHud(
         drawText(pixels, width, height, ox, oy + 30, line, 210);
     }
 }
+
+void drawRecordingIndicator(uint8_t* pixels, int width, int height, float recordingSeconds) {
+    if (width < kPanelWidth + 64 || height < kToolbarHeight + 40) return;
+    constexpr int kBadgeW = 46;
+    constexpr int kBadgeH = 18;
+    const int x = width - kBadgeW - 8;
+    const int y = kToolbarHeight + 8;
+    // Blink at ~1 Hz: on for 0.65 s, off for 0.35 s.
+    const bool lit = std::fmod(std::max(recordingSeconds, 0.f), 1.f) < 0.65f;
+    fillRect(pixels, width, height, x, y, kBadgeW, kBadgeH, 28, 10, 12, 225);
+    if (lit) {
+        // 8x8 pixel red dot (a 6x6 block plus its rounded corners).
+        fillRect(pixels, width, height, x + 5, y + 7, 8, 4, 255, 64, 56, 255);
+        fillRect(pixels, width, height, x + 7, y + 5, 4, 8, 255, 64, 56, 255);
+    }
+    drawText(pixels, width, height, x + 18, y + 6, "REC", lit ? 255 : 165);
+}
+
+void drawToast(uint8_t* pixels, int width, int height, const char* text, bool isError) {
+    if (text == nullptr || text[0] == '\0' || width <= kPanelWidth + 16) return;
+    const int chars = int(std::strlen(text));
+    const int textW = chars * 6 - 1;
+    const int boxW = textW + 18;
+    const int boxH = 19;
+    if (kPanelWidth + boxW + 8 > width) return;
+    const int x = kPanelWidth + ((width - kPanelWidth) - boxW) / 2;
+    const int y = kToolbarHeight + 32;  // sits just below the REC badge row
+    if (y + boxH > height) return;
+    fillRect(pixels, width, height, x, y, boxW, boxH, isError ? 74 : 30, isError ? 20 : 80, isError ? 20 : 48, 235);
+    fillRect(pixels, width, height, x, y, 3, boxH, isError ? 255 : 86, isError ? 96 : 230, isError ? 86 : 140, 255);
+    drawText(pixels, width, height, x + 11, y + 6, text, isError ? 255 : 245);
+}

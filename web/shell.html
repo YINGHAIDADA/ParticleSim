@@ -39,10 +39,61 @@
     canvas.addEventListener('pointerdown', () => canvas.focus({preventScroll: true}));
     canvas.addEventListener('contextmenu', event => event.preventDefault());
     canvas.addEventListener('wheel', event => event.preventDefault(), {passive: false});
+    function triggerDownload(name, blob) {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    }
     // Hide the status as soon as the application delivers its first frame.
     var Module = {
       canvas,
       particleSimStatus: showStatus,
+      // F6 / F7: PNG and GIF bytes come from the headless encoders in particlesim_core.
+      particleSimDownload: function (name, bytes) {
+        const type = name.endsWith('.gif') ? 'image/gif' : 'image/png';
+        triggerDownload(name, new Blob([bytes], {type}));
+      },
+      // F8: record the rendered canvas (including bloom/lighting) to WebM via MediaRecorder.
+      particleSimStartWebm: function () {
+        if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') return false;
+        if (Module._webmRecorder && Module._webmRecorder.state !== 'inactive') return true;
+        const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+          .find(type => MediaRecorder.isTypeSupported(type));
+        if (!mime) return false;
+        try {
+          const recorder = new MediaRecorder(canvas.captureStream(10), {mimeType: mime});
+          const chunks = [];
+          Module._webmResult = 0;  // 0 = recording/pending, 1 = download triggered, 2 = nothing recorded
+          recorder.ondataavailable = event => {
+            if (event.data && event.data.size > 0) chunks.push(event.data);
+          };
+          recorder.onstop = function () {
+            if (chunks.length > 0) triggerDownload('particlesim.webm', new Blob(chunks, {type: 'video/webm'}));
+            Module._webmResult = chunks.length > 0 ? 1 : 2;
+            showStatus('');
+          };
+          recorder.start();
+          Module._webmRecorder = recorder;
+          return true;
+        } catch (err) {
+          console.warn('ParticleSim: WebM recording unavailable', err);
+          return false;
+        }
+      },
+      particleSimStopWebm: function () {
+        const recorder = Module._webmRecorder;
+        Module._webmRecorder = null;
+        if (recorder && recorder.state !== 'inactive') {
+          try { recorder.stop(); } catch (err) { console.warn('ParticleSim: WebM stop failed', err); }
+        } else {
+          Module._webmResult = 2;
+        }
+      },
       preRun: [function () {
         // Keep saved .psim files under /data in IndexedDB so they survive a page reload.
         try {

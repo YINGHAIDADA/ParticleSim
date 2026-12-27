@@ -2583,14 +2583,69 @@ bool ParticleSimulator::checkInvariants(std::string* error) const {
 namespace {
 
 constexpr char kSaveMagic[4] = {'P', 'S', 'I', 'M'};
-constexpr uint16_t kSaveVersion = 1;
+constexpr uint16_t kSaveVersionLegacy = 1;  // raw 8-byte Cell records (struct layout dependent)
+constexpr uint16_t kSaveVersion = 2;        // explicit little-endian fields + bit-packed cells
 constexpr size_t kCellsPerChunk = size_t(64) * 64;
-constexpr size_t kCellBytes = 8;
+constexpr size_t kCellBytes = 8;            // legacy v1 on-disk cell size
+constexpr size_t kPackedCellBytes = 7;      // v2: 55 field bits packed LSB-first into 7 bytes
 constexpr int kMaxChunkCoord = 1 << 20;
 constexpr size_t kMaxSaveBytes = size_t(512) * 1024 * 1024;
-constexpr size_t kMinChunkRecordBytes = 4 + 4 + 1 + 2 + kCellBytes;
+constexpr size_t kMinChunkRecordBytes = 4 + 4 + 1 + 1 + kPackedCellBytes;
 
 void putU8(std::vector<uint8_t>& out, uint8_t value) { out.push_back(value); }
+
+void putVarint(std::vector<uint8_t>& out, uint32_t value) {
+    while (value >= 0x80u) {
+        out.push_back(uint8_t((value & 0x7Fu) | 0x80u));
+        value >>= 7;
+    }
+    out.push_back(uint8_t(value));
+}
+
+// v2 cell layout, bit 0 = least significant bit of byte 0:
+//   [0..4]   id (5 bits)          [5..12]  shade
+//   [13..20] life                 [21..28] heat
+//   [29..36] charge               [37]     updated
+//   [38]     oilFlame             [39..42] waterSoak (4 bits)
+//   [43..46] oilSoak (4 bits)     [47..54] burn
+//   [55..63] always zero
+// Field-by-field packing keeps the bytes identical across compilers and byte orders,
+// independent of the in-memory Cell struct layout. CellLike avoids naming the private Cell type.
+template <typename CellLike>
+void packCellV2(const CellLike& cell, uint8_t out[kPackedCellBytes]) {
+    uint64_t bits = 0;
+    bits |= uint64_t(static_cast<uint8_t>(cell.id)) & 0x1Fu;
+    bits |= uint64_t(cell.shade) << 5;
+    bits |= uint64_t(cell.life) << 13;
+    bits |= uint64_t(cell.heat) << 21;
+    bits |= uint64_t(cell.charge) << 29;
+    bits |= uint64_t(cell.updated ? 1u : 0u) << 37;
+    bits |= uint64_t(cell.oilFlame ? 1u : 0u) << 38;
+    bits |= uint64_t(cell.waterSoak & 0x0Fu) << 39;
+    bits |= uint64_t(cell.oilSoak & 0x0Fu) << 43;
+    bits |= uint64_t(cell.burn) << 47;
+    for (size_t i = 0; i < kPackedCellBytes; ++i) out[i] = uint8_t((bits >> (8 * i)) & 0xFFu);
+}
+
+template <typename CellLike>
+bool unpackCellV2(const uint8_t in[kPackedCellBytes], CellLike& cell) {
+    uint64_t bits = 0;
+    for (size_t i = 0; i < kPackedCellBytes; ++i) bits |= uint64_t(in[i]) << (8 * i);
+    if ((bits >> 55) != 0) return false;
+    const uint8_t id = uint8_t(bits & 0x1Fu);
+    if (id >= static_cast<uint8_t>(Material::Count)) return false;
+    cell.id = Material(id);
+    cell.shade = uint8_t((bits >> 5) & 0xFFu);
+    cell.life = uint8_t((bits >> 13) & 0xFFu);
+    cell.heat = uint8_t((bits >> 21) & 0xFFu);
+    cell.charge = uint8_t((bits >> 29) & 0xFFu);
+    cell.updated = uint8_t((bits >> 37) & 1u);
+    cell.oilFlame = uint8_t((bits >> 38) & 1u);
+    cell.waterSoak = uint8_t((bits >> 39) & 0x0Fu);
+    cell.oilSoak = uint8_t((bits >> 43) & 0x0Fu);
+    cell.burn = uint8_t((bits >> 47) & 0xFFu);
+    return true;
+}
 
 void putU16(std::vector<uint8_t>& out, uint16_t value) {
     out.push_back(uint8_t(value & 0xFFu));
@@ -2651,6 +2706,19 @@ public:
         return uint32_t(raw[0]) | (uint32_t(raw[1]) << 8) | (uint32_t(raw[2]) << 16) | (uint32_t(raw[3]) << 24);
     }
 
+    // Unsigned LEB128, at most 5 bytes (enough for any 32-bit run length).
+    bool varint(uint32_t& value) {
+        value = 0;
+        for (int shift = 0; shift < 35; shift += 7) {
+            const uint8_t byte = u8();
+            if (!m_ok) return false;
+            value |= uint32_t(byte & 0x7Fu) << shift;
+            if ((byte & 0x80u) == 0) return true;
+        }
+        m_ok = false;
+        return false;
+    }
+
     int32_t i32() {
         const uint32_t bits = u32();
         int32_t value = 0;
@@ -2674,7 +2742,7 @@ private:
 }  // namespace
 
 std::vector<uint8_t> ParticleSimulator::saveState() const {
-    static_assert(sizeof(Cell) == kCellBytes, "save format expects an 8-byte cell");
+    static_assert(sizeof(Cell) == kCellBytes, "legacy v1 save format expects an 8-byte cell");
     std::vector<uint8_t> out;
     out.reserve(400 + m_chunks.size() * 512);
     out.insert(out.end(), kSaveMagic, kSaveMagic + 4);
@@ -2723,19 +2791,23 @@ std::vector<uint8_t> ParticleSimulator::saveState() const {
         const Chunk& chunk = *m_chunks.at(key);
         putI32(out, key.x);
         putI32(out, key.y);
-        const uint8_t chunkFlags = uint8_t((chunk.awake ? 1u : 0u) | (chunk.dirty ? 2u : 0u) |
-            (chunk.restless ? 4u : 0u) | (chunk.woken ? 8u : 0u) | (chunk.hasCharge ? 16u : 0u));
+        // v2 only stores persistent scheduling state: awake, woken and pending charge.
+        // dirty/restless are intra-step transients and are never serialized.
+        const uint8_t chunkFlags = uint8_t((chunk.awake ? 1u : 0u) | (chunk.woken ? 8u : 0u) | (chunk.hasCharge ? 16u : 0u));
         putU8(out, chunkFlags);
         size_t index = 0;
         while (index < kCellsPerChunk) {
-            const uint8_t* base = reinterpret_cast<const uint8_t*>(&chunk.cells[index]);
+            uint8_t packed[kPackedCellBytes];
+            packCellV2(chunk.cells[index], packed);
             size_t run = 1;
-            while (index + run < kCellsPerChunk &&
-                   std::memcmp(base, &chunk.cells[index + run], kCellBytes) == 0) {
+            while (index + run < kCellsPerChunk) {
+                uint8_t next[kPackedCellBytes];
+                packCellV2(chunk.cells[index + run], next);
+                if (std::memcmp(packed, next, kPackedCellBytes) != 0) break;
                 ++run;
             }
-            putU16(out, uint16_t(run));
-            out.insert(out.end(), base, base + kCellBytes);
+            putVarint(out, uint32_t(run));
+            out.insert(out.end(), packed, packed + kPackedCellBytes);
             index += run;
         }
     }
@@ -2749,7 +2821,7 @@ bool ParticleSimulator::loadState(std::span<const uint8_t> bytes) {
     if (!in.take(magic, 4) || std::memcmp(magic, kSaveMagic, 4) != 0) return false;
     const uint16_t version = in.u16();
     (void)in.u16();
-    if (version != kSaveVersion) return false;
+    if (version != kSaveVersion && version != kSaveVersionLegacy) return false;
     const uint32_t width = in.u32();
     const uint32_t height = in.u32();
     if (width == 0 || height == 0 || width > (1u << 20) || height > (1u << 20)) return false;
@@ -2814,18 +2886,28 @@ bool ParticleSimulator::loadState(std::span<const uint8_t> bytes) {
         uint16_t anchors = 0;
         bool hasCharge = false;
         while (filled < kCellsPerChunk) {
-            const uint16_t run = in.u16();
-            uint8_t raw[kCellBytes] = {};
-            if (!in.take(raw, kCellBytes)) return false;
-            if (run == 0 || run > kCellsPerChunk - filled) return false;
+            uint32_t run = 0;
             Cell cell{};
-            std::memcpy(&cell, raw, kCellBytes);
-            if (static_cast<uint8_t>(cell.id) >= static_cast<uint8_t>(Material::Count)) return false;
+            if (version == kSaveVersionLegacy) {
+                const uint16_t legacyRun = in.u16();
+                run = legacyRun;
+                if (run == 0 || run > kCellsPerChunk - filled) return false;
+                uint8_t raw[kCellBytes] = {};
+                if (!in.take(raw, kCellBytes)) return false;
+                std::memcpy(&cell, raw, kCellBytes);
+                if (static_cast<uint8_t>(cell.id) >= static_cast<uint8_t>(Material::Count)) return false;
+            } else {
+                if (!in.varint(run)) return false;
+                if (run == 0 || run > kCellsPerChunk - filled) return false;
+                uint8_t raw[kPackedCellBytes] = {};
+                if (!in.take(raw, kPackedCellBytes)) return false;
+                if (!unpackCellV2(raw, cell)) return false;
+            }
             const bool present = cell.id != Material::Empty && cell.id != Material::Count;
             if (present) occupied = uint16_t(occupied + run);
             if (present && infoOf(cell.id).phase == Phase::Static) anchors = uint16_t(anchors + run);
             if (cell.charge > 0) hasCharge = true;
-            for (uint16_t i = 0; i < run; ++i) chunk->cells[filled + i] = cell;
+            for (uint32_t i = 0; i < run; ++i) chunk->cells[filled + i] = cell;
             filled += run;
         }
         if (occupied == 0) return false;

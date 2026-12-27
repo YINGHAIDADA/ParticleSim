@@ -19,7 +19,7 @@ option(PARTICLESIM_BUILD_APP "Build the desktop / web application (OFF builds on
 # -----------------------------------------------------------------------------
 # Headless simulation core (no SDL / Vulkan / spdlog dependency)
 # -----------------------------------------------------------------------------
-add_library(particlesim_core STATIC src/ParticleSim.cpp src/Hud.cpp)
+add_library(particlesim_core STATIC src/ParticleSim.cpp src/Hud.cpp src/Export.cpp)
 target_include_directories(particlesim_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 # Keep symbols in Debug without leaving the simulation hot loop unoptimized.
 target_compile_options(particlesim_core PRIVATE
