@@ -11,11 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure headless core
-        run: cmake -S . -B build-test -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPARTICLESIM_BUILD_APP=OFF -DPARTICLESIM_BUILD_TESTS=ON
+        run: cmake -S . -B output/headless-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPARTICLESIM_BUILD_APP=OFF -DPARTICLESIM_BUILD_TESTS=ON
       - name: Build core and tests
-        run: cmake --build build-test --parallel
+        run: cmake --build output/headless-debug --parallel
       - name: Run CTest
-        run: ctest --test-dir build-test --output-on-failure
+        run: ctest --test-dir output/headless-debug --output-on-failure
 
   web-build:
     name: WebAssembly build (Emscripten)
@@ -25,20 +25,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure web build
-        run: emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release -DPARTICLESIM_BUILD_TESTS=OFF
+        run: emcmake cmake -S . -B output/web-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DPARTICLESIM_BUILD_TESTS=OFF
       - name: Build web bundle
-        run: cmake --build build-web --parallel
+        run: cmake --build output/web-release --parallel
       - name: Check bundle artifacts
         run: |
-          test -s build-web/ParticleSim.html
-          test -s build-web/ParticleSim.js
-          test -s build-web/ParticleSim.wasm
-          ls -l build-web/ParticleSim.html build-web/ParticleSim.js build-web/ParticleSim.wasm
+          test -s output/web-release/ParticleSim.html
+          test -s output/web-release/ParticleSim.js
+          test -s output/web-release/ParticleSim.wasm
+          ls -l output/web-release/ParticleSim.html output/web-release/ParticleSim.js output/web-release/ParticleSim.wasm
       - name: Upload web bundle
         uses: actions/upload-artifact@v4
         with:
           name: particlesim-web
           path: |
-            build-web/ParticleSim.html
-            build-web/ParticleSim.js
-            build-web/ParticleSim.wasm
+            output/web-release/ParticleSim.html
+            output/web-release/ParticleSim.js
+            output/web-release/ParticleSim.wasm

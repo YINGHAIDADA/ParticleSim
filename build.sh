@@ -23,6 +23,7 @@ usage() {
   VULKAN_SDK        指定 Vulkan SDK 路径（未设置时在 macOS/Linux 下自动探测）
   CC / CXX          指定 C / C++ 编译器
   CMAKE             指定 cmake 可执行文件
+  BUILD_DIR         覆盖构建目录（默认 output/<平台>-<配置>，如 output/macOS-debug）
 EOF
 }
 

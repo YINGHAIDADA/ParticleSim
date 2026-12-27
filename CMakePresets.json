@@ -1,4 +1,4 @@
-﻿{
+{
     "version": 6,
     "configurePresets": [
         {
@@ -81,6 +81,27 @@
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Release"
             }
+        },
+        {
+            "name": "headless-debug",
+            "displayName": "Headless core + tests (Debug, no SDL/Vulkan)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/output/headless-debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "PARTICLESIM_BUILD_APP": "OFF",
+                "PARTICLESIM_BUILD_TESTS": "ON"
+            }
+        },
+        {
+            "name": "web-release",
+            "displayName": "WebAssembly Release (configure through emcmake)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/output/web-release",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "PARTICLESIM_BUILD_TESTS": "OFF"
+            }
         }
     ],
     "buildPresets": [
@@ -89,6 +110,8 @@
         { "name": "linux-debug", "configurePreset": "linux-debug" },
         { "name": "linux-release", "configurePreset": "linux-release" },
         { "name": "win-debug", "configurePreset": "win-debug" },
-        { "name": "win-release", "configurePreset": "win-release" }
+        { "name": "win-release", "configurePreset": "win-release" },
+        { "name": "headless-debug", "configurePreset": "headless-debug" },
+        { "name": "web-release", "configurePreset": "web-release" }
     ]
 }

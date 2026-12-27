@@ -27,9 +27,9 @@
 - [x] 验收命令：
 
 ```bash
-cmake -S . -B build-test -DPARTICLESIM_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Debug
-cmake --build build-test --parallel
-ctest --test-dir build-test --output-on-failure
+cmake --preset headless-debug          # 等价于 cmake -S . -B output/headless-debug -DPARTICLESIM_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Debug
+cmake --build --preset headless-debug --parallel
+ctest --test-dir output/headless-debug --output-on-failure
 ```
 
 ### 0.4 性能基础与观测
@@ -79,16 +79,16 @@ ctest --test-dir build-test --output-on-failure
   - 改动：`src/ParticleSim.cpp`、`src/ParticleSim.h`（私有成员函数声明）。
   - 验收：原有 10 组全绿；`react()` 函数体 < 120 行（当前约 400 行）；新增 `react handlers cover every material` 用例：除 `Empty` 外每个材料处理器非空，`Empty` 为空。
 - [x] **1.5.3 材料元数据一致性测试**：`tests/test_particlesim.cpp` 增加 `material table consistency` 与「随机画笔后每种新材料的 `checkInvariants`」冒烟。
-  - 完成：新增 `material table consistency`、`react handlers cover every material`、`invariants for every material` 三组用例；总计 13 组 / 296 checks 全绿（`ctest --test-dir build-test` 与 `build-desktop` 均通过）。
+  - 完成：新增 `material table consistency`、`react handlers cover every material`、`invariants for every material` 三组用例；总计 13 组 / 296 checks 全绿（`ctest --test-dir output/headless-debug` 与 `output/macOS-debug` 均通过）。
 
 #### 波次 2 —— 网页版可用性（P0，已完成 2026-12-27；Emscripten 4.0.8）
 
 - [x] **1.5.4 网页版存档持久化（IDBFS）**：CMake 的 `EMSCRIPTEN` 分支链接加 `-lidbfs.js` 与 `-sFORCE_FILESYSTEM=1`；`web/shell.html` 在 `Module.preRun` 中 `FS.mkdir('/data')` → `FS.mount(IDBFS, {}, '/data')` → `FS.syncfs(true, cb)` 回填已有存档；`main.cpp` 在 `__EMSCRIPTEN__` 下把 `m_SavePath` 设为 `/data/quick.psim`，`quickSave()` 成功后调用一次 `FS.syncfs(false, cb)`。降级方案（若 IDBFS 异步时序在 4.0.8 上有问题）：改为 Blob 下载 `.psim` + 隐藏 `<input type=file>` 上传，两条路都只动 `shell.html` 与 `main.cpp`。
   - 完成：4.0.8 的 `preRun` 不会等待返回的 Promise，改用 `addRunDependency('idbfs-sync')` + `FS.syncfs(true, cb)` 内 `removeRunDependency`，数据回填完成才进 `main()`；`EM_JS webSyncPersistentFilesystem()` 在 `F5` 保存成功后 `FS.syncfs(false)` 落盘。`shell.html` 另加 data-URI favicon 消除 404。
-  - 验收记录（本机 macOS，`python3 -m http.server 8765 -d build-web`，Chrome 159 无头 + CDP 真实鼠标/键盘事件）：拖拽画笔 → `F5` 后标题 `… | saved`，`FS.readFile('/data/quick.psim')` 得 180,963 字节 / FNV `830350124`，`indexedDB.databases()` 返回 `[{name:"/data"}]`；刷新后新文档里 `FS.readFile` 同字节同哈希，标题不含 `loaded`；点击画布取得焦点后 `F9` 标题出现 `… | loaded`。桌面/无头构建与 CTest 同步复验通过。
-  - 验收：`emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build-web`；`python3 -m http.server -d build-web` 打开页面 → 画几笔 → 按 `F5` → 刷新 → 按 `F9`，标题显示 `loaded` 且画面与刷新前一致；`window.indexedDB.databases()` 可见 `ParticleSim` 所用库。
-- [x] **1.5.5 CI 增加 Web 构建 job**：`.github/workflows/ci.yml` 新增 `web-build`：`emscripten/emsdk:4.0.8` 容器 + Ninja 构建，上传 `build-web/ParticleSim.{html,js,wasm}` 为 artifact。Pages 部署留到 P2 统一做。
-  - 完成：job 已写入工作流（含产物非空校验后 `actions/upload-artifact@v4`）。本机用同一组命令 `emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release -DPARTICLESIM_BUILD_TESTS=OFF && cmake --build build-web --parallel` 构建成功；GitHub 托管 runner 上的首次执行待推送后确认。
+  - 验收记录（本机 macOS，`python3 -m http.server 8765 -d output/web-release`，Chrome 159 无头 + CDP 真实鼠标/键盘事件）：拖拽画笔 → `F5` 后标题 `… | saved`，`FS.readFile('/data/quick.psim')` 得 180,963 字节 / FNV `830350124`，`indexedDB.databases()` 返回 `[{name:"/data"}]`；刷新后新文档里 `FS.readFile` 同字节同哈希，标题不含 `loaded`；点击画布取得焦点后 `F9` 标题出现 `… | loaded`。桌面/无头构建与 CTest 同步复验通过。
+  - 验收：`emcmake cmake --preset web-release && cmake --build --preset web-release`（等价于 `emcmake cmake -S . -B output/web-release -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build output/web-release`）；`python3 -m http.server -d output/web-release` 打开页面 → 画几笔 → 按 `F5` → 刷新 → 按 `F9`，标题显示 `loaded` 且画面与刷新前一致；`window.indexedDB.databases()` 可见 `ParticleSim` 所用库。
+- [x] **1.5.5 CI 增加 Web 构建 job**：`.github/workflows/ci.yml` 新增 `web-build`：`emscripten/emsdk:4.0.8` 容器 + Ninja 构建，上传 `output/web-release/ParticleSim.{html,js,wasm}` 为 artifact。Pages 部署留到 P2 统一做。
+  - 完成：job 已写入工作流（含产物非空校验后 `actions/upload-artifact@v4`）。本机用同一组命令 `emcmake cmake -S . -B output/web-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DPARTICLESIM_BUILD_TESTS=OFF && cmake --build output/web-release --parallel` 构建成功；GitHub 托管 runner 上的首次执行待推送后确认。
 
 #### 波次 4 —— 性能与发布（P1/P2，约 4 人日）
 

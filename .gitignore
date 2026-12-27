@@ -1,4 +1,7 @@
 .vscode/
+# 所有构建产物统一放在 output/（见 README「构建产物目录」）
 output/
-build*/
+# 兜底忽略临时放在根目录的构建目录
+/build*/
 **/*.log
+.DS_Store

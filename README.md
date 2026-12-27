@@ -52,14 +52,16 @@
 ```bash
 # macOS / Linux：在终端加载 emsdk（Windows 使用 emsdk_env.bat）
 source /path/to/emsdk/emsdk_env.sh
-emcmake cmake -S . -B output/web-release -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build output/web-release --parallel
+emcmake cmake --preset web-release
+cmake --build --preset web-release
 python3 -m http.server 8000 --bind 127.0.0.1 --directory output/web-release
 ```
 
+（等价的显式命令：`emcmake cmake -S . -B output/web-release -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build output/web-release --parallel`。）
+
 用支持 WebGL2 的浏览器打开 [http://127.0.0.1:8000/ParticleSim.html](http://127.0.0.1:8000/ParticleSim.html)。点击画布聚焦后即可使用鼠标、滚轮和下方列出的快捷键。网页版使用单线程，无需 Vulkan SDK 或跨源隔离配置。
 
-部署时把构建生成的 `ParticleSim.html`、`ParticleSim.js` 和 `ParticleSim.wasm` 放进同一个静态网站目录，通过 HTTP(S) 访问。服务器应以 `application/wasm` 提供 `.wasm`；直接双击 HTML 不能加载 WASM。若页面提示 WebGL2 不可用，请检查浏览器的图形加速设置。
+部署时把 `output/web-release/` 下构建生成的 `ParticleSim.html`、`ParticleSim.js` 和 `ParticleSim.wasm` 放进同一个静态网站目录，通过 HTTP(S) 访问。服务器应以 `application/wasm` 提供 `.wasm`；直接双击 HTML 不能加载 WASM。若页面提示 WebGL2 不可用，请检查浏览器的图形加速设置。
 
 ### 桌面版（Vulkan）
 
@@ -129,25 +131,46 @@ cd ParticleSim
 
 ##### 通用跨平台 CMake 命令（macOS / Linux / Windows PowerShell）
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release --parallel
+cmake -S . -B output/desktop-release -DCMAKE_BUILD_TYPE=Release
+cmake --build output/desktop-release --config Release --parallel
 ```
-或使用仓库自带的 `CMakePresets.json`（需安装 `Ninja`）：
+或使用仓库自带的 `CMakePresets.json`（需安装 `Ninja`，预设的构建目录统一为 `output/<预设名>`）：
 ```bash
-# 可选预设: macOS-debug / macOS-release / linux-debug / linux-release / win-debug / win-release
+# 桌面预设: macOS-debug / macOS-release / linux-debug / linux-release / win-debug / win-release
+# 另有 headless-debug（无头测试）与 web-release（网页版，配置时需先加载 emsdk 并用 emcmake）
 cmake --preset win-release
 cmake --build --preset win-release
 ```
+
+`./build.sh` 的默认构建目录同理：`output/macOS-debug`、`output/linux-release` 等（`BUILD_DIR=...` 可覆盖）。
 
 > **调试提示**：运行时设置环境变量 `PARTICLESIM_VALIDATION=1` 可开启 `VK_LAYER_KHRONOS_validation` 校验层输出。
 
 ##### 无头测试（无需 SDL / Vulkan）
 ```bash
-cmake -S . -B build-test -DPARTICLESIM_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Debug
-cmake --build build-test --parallel
-ctest --test-dir build-test --output-on-failure
+cmake --preset headless-debug          # 等价于 cmake -S . -B output/headless-debug -DPARTICLESIM_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Debug
+cmake --build --preset headless-debug --parallel
+ctest --test-dir output/headless-debug --output-on-failure
 ```
 `-DPARTICLESIM_BUILD_APP=OFF` 会跳过第三方依赖拉取与 Vulkan 探测，只构建 `particlesim_core` 与测试程序。
+
+### 构建产物目录（`output/`）
+
+所有构建产物统一放在仓库根目录的 `output/` 下，已被 `.gitignore` 忽略，不会被提交；仓库根目录不再出现 `build-*` 目录。每个子目录是一套独立的 CMake 构建树（含 `CMakeCache.txt`、`_deps/` 与可执行文件），互不混用：
+
+| 目录 | 内容 | 入口 |
+| :--- | :--- | :--- |
+| `output/macOS-debug`、`output/linux-release`、`output/macOS-release` … | 桌面版 `ParticleSim` 可执行文件、着色器 `.spv`、`_deps` | `./build.sh`（平台-配置命名）或 `cmake --preset macOS-release` 等 |
+| `output/desktop-release`（示例名） | 手动 CMake 命令构建的桌面版 | `cmake -S . -B output/desktop-release …` |
+| `output/web-release/` | 网页版 `ParticleSim.html` / `.js` / `.wasm`（可直接作为静态站点根目录） | `emcmake cmake --preset web-release` |
+| `output/headless-debug/` | 无头 `particlesim_tests` 与 `libparticlesim_core.a` | `cmake --preset headless-debug` |
+
+清理方式：
+
+```bash
+./build.sh --clean-all     # 删除 build.sh 当前的构建目录（含 _deps）
+rm -rf output              # 清空全部构建产物，下次重新配置即可
+```
 
 ---
 
@@ -208,9 +231,11 @@ ParticleSim/
 │   └── render/           # Vulkan / WebGL2 渲染后端与共用呈现接口
 ├── tests/
 │   └── test_particlesim.cpp # 无头回归测试（CTest，无需 SDL/Vulkan）
-├── web/shell.html        # Emscripten 网页入口模板
+├── web/shell.html        # 网页入口模板（IDBFS 挂载与存档持久化引导）
+├── .github/workflows/ci.yml # GitHub Actions：Linux 无头测试 + Emscripten 网页版构建
 ├── CMakeLists.txt        # 跨平台 CMake 构建定义（自动探测 Vulkan SDK 与着色器编译器）
-├── CMakePresets.json     # macOS / Linux / Windows 标准构建预设
+├── CMakePresets.json     # macOS / Linux / Windows 桌面预设 + headless-debug + web-release
 ├── ROADMAP.md            # 分阶段路线图与完成状态
-└── build.sh              # macOS / Linux 便捷构建与运行脚本
+├── build.sh              # macOS / Linux 便捷构建与运行脚本（输出到 output/<平台>-<配置>）
+└── output/               # 构建产物（自动生成、已被 .gitignore 忽略，见「构建产物目录」）
 ```
