@@ -7,6 +7,7 @@
 #include "Export.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -547,10 +548,11 @@ void testPngExport() {
 struct DecodedGif {
     int width = 0;
     int height = 0;
-    std::vector<uint8_t> palette;
+    std::vector<uint8_t> palette;  // global colour table (may be empty)
     struct Frame {
         int delay = 0;
         std::vector<uint8_t> indices;
+        std::vector<uint8_t> palette;  // local colour table when present, else the global one
     };
     std::vector<Frame> frames;
 };
@@ -625,13 +627,15 @@ bool testDecodeGif(const std::vector<uint8_t>& bytes, DecodedGif& gif) {
     if (bytes.size() < 13 || std::memcmp(bytes.data(), "GIF89a", 6) != 0) return false;
     gif.width = bytes[6] | (bytes[7] << 8);
     gif.height = bytes[8] | (bytes[9] << 8);
-    const uint8_t packed = bytes[10];
-    if ((packed & 0x80u) == 0) return false;
-    const size_t gctBytes = (size_t(1) << ((packed & 7u) + 1)) * 3;
+    const uint8_t screenPacked = bytes[10];
     size_t pos = 13;
-    if (pos + gctBytes > bytes.size()) return false;
-    gif.palette.assign(bytes.begin() + std::ptrdiff_t(pos), bytes.begin() + std::ptrdiff_t(pos + gctBytes));
-    pos += gctBytes;
+    gif.palette.clear();
+    if ((screenPacked & 0x80u) != 0) {
+        const size_t gctBytes = (size_t(1) << ((screenPacked & 7u) + 1)) * 3;
+        if (pos + gctBytes > bytes.size()) return false;
+        gif.palette.assign(bytes.begin() + std::ptrdiff_t(pos), bytes.begin() + std::ptrdiff_t(pos + gctBytes));
+        pos += gctBytes;
+    }
     int pendingDelay = 0;
     while (pos < bytes.size()) {
         const uint8_t block = bytes[pos++];
@@ -658,8 +662,20 @@ bool testDecodeGif(const std::vector<uint8_t>& bytes, DecodedGif& gif) {
             if (pos + 9 > bytes.size()) return false;
             const int w = bytes[pos + 4] | (bytes[pos + 5] << 8);
             const int h = bytes[pos + 6] | (bytes[pos + 7] << 8);
-            if (w != gif.width || h != gif.height || (bytes[pos + 8] & 0x80u) != 0) return false;
+            if (w != gif.width || h != gif.height || (bytes[pos + 8] & 0x40u) != 0) return false;
+            const uint8_t desc = bytes[pos + 8];
             pos += 9;
+            DecodedGif::Frame frame;
+            frame.delay = pendingDelay;
+            if ((desc & 0x80u) != 0) {
+                const size_t lctBytes = (size_t(1) << ((desc & 7u) + 1)) * 3;
+                if (pos + lctBytes > bytes.size()) return false;
+                frame.palette.assign(bytes.begin() + std::ptrdiff_t(pos), bytes.begin() + std::ptrdiff_t(pos + lctBytes));
+                pos += lctBytes;
+            } else {
+                frame.palette = gif.palette;
+            }
+            if (frame.palette.empty()) return false;
             if (pos >= bytes.size()) return false;
             const int minCodeSize = bytes[pos++];
             std::vector<uint8_t> data;
@@ -670,8 +686,6 @@ bool testDecodeGif(const std::vector<uint8_t>& bytes, DecodedGif& gif) {
                 data.insert(data.end(), bytes.begin() + std::ptrdiff_t(pos), bytes.begin() + std::ptrdiff_t(pos + len));
                 pos += len;
             }
-            DecodedGif::Frame frame;
-            frame.delay = pendingDelay;
             if (!testLzwDecode(data, minCodeSize, frame.indices)) return false;
             if (frame.indices.size() != size_t(w) * size_t(h)) return false;
             gif.frames.push_back(std::move(frame));
@@ -682,93 +696,135 @@ bool testDecodeGif(const std::vector<uint8_t>& bytes, DecodedGif& gif) {
     return false;
 }
 
-uint8_t testQuantizeRgba(const uint8_t* p) {
+std::array<uint8_t, 3> testCompositeOverBackground(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     static const uint8_t background[3] = {25, 25, 25};
-    const uint32_t alpha = p[3];
+    const uint32_t alpha = a;
     const uint32_t keep = 255u - alpha;
-    const uint32_t r = (uint32_t(p[0]) * alpha + background[0] * keep + 127u) / 255u;
-    const uint32_t g = (uint32_t(p[1]) * alpha + background[1] * keep + 127u) / 255u;
-    const uint32_t b = (uint32_t(p[2]) * alpha + background[2] * keep + 127u) / 255u;
-    const uint32_t r6 = (r * 5u + 127u) / 255u;
-    const uint32_t g6 = (g * 5u + 127u) / 255u;
-    const uint32_t b6 = (b * 5u + 127u) / 255u;
-    uint8_t index = uint8_t(r6 * 36u + g6 * 6u + b6);
-    const uint32_t high = std::max(r, std::max(g, b));
-    const uint32_t low = std::min(r, std::min(g, b));
-    if (high - low <= 24u) {
-        const uint32_t mean = (r + g + b) / 3u;
-        index = uint8_t(216u + (mean * 39u + 127u) / 255u);
-    }
-    return index;
+    return {
+        uint8_t((uint32_t(r) * alpha + background[0] * keep + 127u) / 255u),
+        uint8_t((uint32_t(g) * alpha + background[1] * keep + 127u) / 255u),
+        uint8_t((uint32_t(b) * alpha + background[2] * keep + 127u) / 255u),
+    };
 }
 
 void testGifExport() {
-    const int w = 20;
-    const int h = 10;
-    std::vector<uint8_t> frame0(size_t(w) * h * 4, 0);
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            uint8_t* p = frame0.data() + (size_t(y) * w + size_t(x)) * 4;
-            if (x % 4 == 0) {
-                p[0] = 219; p[1] = 73; p[2] = 170; p[3] = 255;       // opaque palette colour
-            } else if (x % 4 == 1) {
-                p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 128;          // semi-transparent red
-            } else if (x % 4 == 2) {
-                p[0] = 255; p[1] = 255; p[2] = 255; p[3] = 255;      // pure white
-            } // x % 4 == 3 stays fully transparent (0,0,0,0)
-            (void)y;
+    struct Swatch { uint8_t r, g, b, a; };
+    const int w = 48, h = 16;
+    const Swatch swatches0[] = {
+        {219, 73, 170, 255}, {255, 255, 255, 255}, {255, 0, 0, 128}, {20, 100, 170, 255},
+        {142, 154, 170, 255}, {255, 180, 40, 255}, {46, 150, 42, 255}, {0, 0, 0, 0},
+    };
+    // Frame 1 uses a completely different hue set: a per-frame palette has to follow it.
+    const Swatch swatches1[] = {
+        {12, 200, 240, 255}, {240, 30, 60, 255}, {90, 220, 80, 255}, {35, 35, 35, 255},
+        {255, 200, 0, 200}, {90, 60, 30, 255}, {180, 180, 200, 128}, {5, 5, 5, 0},
+    };
+    const auto buildFrame = [&](const Swatch* swatch, std::vector<uint8_t>& rgba,
+                                std::vector<std::array<uint8_t, 3>>& expect) {
+        rgba.assign(size_t(w) * h * 4, 0);
+        expect.resize(size_t(w) * h);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const Swatch& s = swatch[x / (w / 8)];
+                uint8_t* p = &rgba[(size_t(y) * w + size_t(x)) * 4];
+                p[0] = s.r; p[1] = s.g; p[2] = s.b; p[3] = s.a;
+                expect[size_t(y) * w + size_t(x)] = testCompositeOverBackground(s.r, s.g, s.b, s.a);
+            }
         }
-    }
-    std::vector<uint8_t> expect0(size_t(w) * h);
-    for (size_t i = 0; i < expect0.size(); ++i) expect0[i] = testQuantizeRgba(frame0.data() + i * 4);
-    CHECK(expect0[0] == 153);  // (219,73,170) -> cube (4,1,3) = 204,51,153
-    CHECK(expect0[1] == 108);  // red at 50% over #191919 -> (140,12,12) -> cube (3,0,0)
-    CHECK(expect0[2] == 255);  // pure white -> last grey ramp entry
-    CHECK(expect0[3] == 220);  // transparent -> background (25,25,25) -> grey ramp entry 4 (26,26,26)
-    const std::vector<uint8_t> frame1(size_t(w) * h * 4, 0);  // all transparent
+    };
+    std::vector<uint8_t> frame0, frame1;
+    std::vector<std::array<uint8_t, 3>> expect0, expect1;
+    buildFrame(swatches0, frame0, expect0);
+    buildFrame(swatches1, frame1, expect1);
 
-    psim::GifEncoder gif(w, h, 10);
+    psim::GifEncoder gif(w, h, 3);
     CHECK(gif.valid());
-    CHECK(gif.addFrame(frame0));
-    CHECK(gif.addFrame(frame1));
+    CHECK(gif.addFrame(frame0, 3));
+    CHECK(gif.addFrame(frame1, 4));
+    CHECK(gif.addFrame(frame0));  // default delay from the constructor (3 cs)
     CHECK(!gif.addFrame(std::vector<uint8_t>(4, 0)));
     const std::vector<uint8_t> bytes = gif.finish();
     CHECK(gif.finished());
-    CHECK(gif.frameCount() == 2);
+    CHECK(gif.frameCount() == 3);
     CHECK(gif.finish() == bytes);
     CHECK(!gif.addFrame(frame0));
     CHECK(bytes.size() > 800);
     CHECK(bytes.back() == 0x3B);
     static constexpr char kLoop[] = "NETSCAPE2.0";
     CHECK(std::search(bytes.begin(), bytes.end(), kLoop, kLoop + 11) != bytes.end());
+    CHECK(bytes.size() > 13 && (bytes[10] & 0x80u) == 0);  // no global table: frames carry local ones
 
     DecodedGif decoded;
     CHECK(testDecodeGif(bytes, decoded));
     CHECK(decoded.width == w && decoded.height == h);
-    CHECK(decoded.palette.size() == 768);
-    CHECK(decoded.frames.size() == 2);
-    if (decoded.frames.size() == 2) {
-        CHECK(decoded.frames[0].delay == 10);
-        CHECK(decoded.frames[1].delay == 10);
-        CHECK(decoded.frames[0].indices == expect0);
-        CHECK(decoded.frames[1].indices == std::vector<uint8_t>(size_t(w) * h, expect0[3]));
+    CHECK(decoded.frames.size() == 3);
+    if (decoded.frames.size() == 3) {
+        CHECK(decoded.frames[0].delay == 3);
+        CHECK(decoded.frames[1].delay == 4);
+        CHECK(decoded.frames[2].delay == 3);
+        const auto checkFrame = [&](const DecodedGif::Frame& frame,
+                                    const std::vector<std::array<uint8_t, 3>>& expect,
+                                    const char* label) {
+            CHECK(frame.palette.size() == 768);
+            CHECK(frame.indices.size() == expect.size());
+            int worst = 0;
+            for (size_t i = 0; i < expect.size() && frame.palette.size() == 768; ++i) {
+                const uint8_t* c = &frame.palette[size_t(frame.indices[i]) * 3];
+                for (int k = 0; k < 3; ++k) worst = std::max(worst, std::abs(int(c[k]) - int(expect[i][k])));
+            }
+            if (worst > 2) {
+                ++g_failures;
+                std::printf("  FAIL %s colour error %d\n", label, worst);
+            }
+            CHECK(worst <= 2);
+        };
+        checkFrame(decoded.frames[0], expect0, "frame0");
+        checkFrame(decoded.frames[1], expect1, "frame1");
+        checkFrame(decoded.frames[2], expect0, "frame2");
     }
-    // Palette spot checks: 3-3-2 levels.
-    CHECK(decoded.palette.size() >= 768);
-    if (decoded.palette.size() >= 768) {
-        CHECK(decoded.palette[153 * 3 + 0] == 204);
-        CHECK(decoded.palette[153 * 3 + 1] == 51);
-        CHECK(decoded.palette[220 * 3 + 0] == 26);
-        CHECK(decoded.palette[220 * 3 + 1] == 26);
-        CHECK(decoded.palette[220 * 3 + 2] == 26);
-        CHECK(decoded.palette[255 * 3 + 0] == 255);
+
+    // A many-colour gradient frame must stay close to the source (median cut + cached mapping).
+    {
+        const int gw = 64, gh = 32;
+        std::vector<uint8_t> grad(size_t(gw) * gh * 4);
+        std::vector<std::array<uint8_t, 3>> expect(size_t(gw) * gh);
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                uint8_t* p = &grad[(size_t(y) * gw + size_t(x)) * 4];
+                p[0] = uint8_t(x * 255 / (gw - 1));
+                p[1] = uint8_t(y * 255 / (gh - 1));
+                p[2] = uint8_t((x + y) * 255 / (gw + gh - 2));
+                p[3] = 255;
+                expect[size_t(y) * gw + size_t(x)] = {p[0], p[1], p[2]};
+            }
+        }
+        psim::GifEncoder gradient(gw, gh);
+        CHECK(gradient.valid());
+        CHECK(gradient.addFrame(grad));
+        const std::vector<uint8_t> gradBytes = gradient.finish();
+        DecodedGif gradDecoded;
+        CHECK(testDecodeGif(gradBytes, gradDecoded));
+        CHECK(gradDecoded.frames.size() == 1);
+        if (gradDecoded.frames.size() == 1) {
+            const auto& frame = gradDecoded.frames[0];
+            CHECK(frame.delay == 3);
+            CHECK(frame.palette.size() == 768);
+            CHECK(frame.indices.size() == expect.size());
+            int worst = 0;
+            for (size_t i = 0; i < expect.size() && frame.palette.size() == 768; ++i) {
+                const uint8_t* c = &frame.palette[size_t(frame.indices[i]) * 3];
+                for (int k = 0; k < 3; ++k) worst = std::max(worst, std::abs(int(c[k]) - int(expect[i][k])));
+            }
+            if (worst > 24) std::printf("  note: gradient worst channel error %d\n", worst);
+            CHECK(worst <= 24);
+        }
     }
 
     // Argument validation and frame cap.
     psim::GifEncoder bad(0, 4, 10);
     CHECK(!bad.valid());
     CHECK(!bad.addFrame({}));
-    psim::GifEncoder tiny(4, 4, 10);
+    psim::GifEncoder tiny(4, 4, 3);
     const std::vector<uint8_t> tinyFrame(size_t(4) * 4 * 4, 0);
     int accepted = 0;
     while (tiny.addFrame(tinyFrame)) ++accepted;

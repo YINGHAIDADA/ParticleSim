@@ -34,11 +34,11 @@
   - 版本化二进制快照（`PSIM` **v2**）：只为非空区块写入；头部字段全部按小端显式序列化，单元格按字段位打包为 7 字节（55 bit：id 5 / shade 8 / life 8 / heat 8 / charge 8 / updated 1 / oilFlame 1 / waterSoak 4 / oilSoak 4 / burn 8），区块内对打包后的单元格做变长长度 RLE，键按坐标排序，字节序与编译器无关、可字节级复现；仍可读取旧版 v1（raw 8 字节 `Cell`）存档并在保存时自动升级为 v2；损坏/截断/非法版本会被拒绝且不破坏当前世界。
   - `F5` 快速存档、`F9` 快速读档；桌面版存到 `SDL_GetPrefPath("ParticleSim","ParticleSim")/quick.psim`，网页版存到 IndexedDB（IDBFS 挂载的 `/data/quick.psim`），刷新页面后仍可读回；每次落笔、形状提交、清空与读档前自动保存快照，支持 32 步撤销/重做（快照同时恢复 RNG 与模拟时钟）。
 - **画布导出**
-  - `F6` 把当前世界区域导出为无损 PNG（RGBA 8-bit、保留透明背景，默认窗口下为 511×402、随启动窗口像素尺寸而定，由内置无依赖编码器生成）；`F7` 开始/再按一次停止录制 10 fps 的动态 GIF（固定 6×6×6 色立方 + 40 级灰阶调色板、LZW）；`F8` 开始/停止录制 WebM（网页版用浏览器 `MediaRecorder` 录制整张渲染画布，含 HUD 与泛光；桌面版把画布区域送入系统 `ffmpeg` 编码为 VP9，缺失时给出 `webm needs ffmpeg` 提示并回退尝试 VP8）。
+  - `F6` 把当前世界区域导出为无损 PNG（RGBA 8-bit、保留透明背景，默认窗口下为 511×402、随启动窗口像素尺寸而定，由内置无依赖编码器生成）；`F7` 开始/再按一次停止录制 **30 fps** 的动态 GIF（**每帧独立的 256 色中位切分局部调色板**，经 5-5-5 直方图量化 + 最近色缓存映射，LZW 压缩；每帧延时按真实间隔写入 3–4 cs 并携带小数余量，长时播放速度准确；上限 1800 帧约 60 秒）；`F8` 开始/停止录制 WebM（网页版用浏览器 `MediaRecorder` 录制整张渲染画布，含 HUD 与泛光；桌面版把画布区域送入系统 `ffmpeg` 编码为 VP9，缺失时给出 `webm needs ffmpeg` 提示并回退尝试 VP8）。
   - 录制反馈：录制期间画布右上角显示**闪烁红点 + `REC` 徽标**；开始录制、停止保存成功或失败都会在画布顶部弹出约 3 秒的提示条（`GIF RECORDING - F7 STOPS`、`GIF SAVED`、`WEBM EXPORTING...` → `WEBM SAVED`、`WEBM NEEDS FFMPEG` 等，失败为红色），标题栏同步显示 `exported particlesim.xxx`。红点与提示只画在屏幕像素上：GIF 与桌面 WebM 只编码世界画布（不含徽标/提示）；网页版 WebM 用 MediaRecorder 录制整张渲染画布，会把这些界面元素一并录进去。
   - 导出位置：桌面端写入 `SDL_GetPrefPath("ParticleSim","ParticleSim")/`，文件名固定为 `particlesim.png` / `particlesim.gif` / `particlesim.webm`（重复导出会覆盖）——macOS 为 `~/Library/Application Support/ParticleSim/ParticleSim/`，Linux 为 `~/.local/share/ParticleSim/ParticleSim/`，Windows 为 `%APPDATA%\ParticleSim\ParticleSim\`；桌面端保存成功后日志会打印完整路径（`exported /.../particlesim.gif`）。网页版不会落盘到 IndexedDB，而是触发浏览器下载到**默认下载目录**（同名文件由浏览器自动加序号）。GIF 上限 900 帧（10 fps 下约 90 秒），单次只允许录制一种格式。
 - **无头测试与性能观测**
-  - 模拟内核拆为独立 `particlesim_core` 静态库（不依赖 SDL/Vulkan），材料行为集中在 `MaterialInfo` 表（`materialTable()` / `infoOf()`），`react()` 按材料分派到 `kReactHandlers` 处理器表，`Export.h/cpp` 提供零依赖的 PNG/GIF 编码器；内置 CTest 回归测试（18 组 / 376 checks）：材料表一致性、处理器覆盖、固定时间步长、重力、火花烧结玻璃、玻璃遇冷水淬裂、岩浆汽化、PNG/GIF 往返解码、存档往返与确定性、v2 金样字节哈希、v1 旧档读取升级、损坏输入拒绝、随机编辑与逐材料绘制下区块计数不变量。
+  - 模拟内核拆为独立 `particlesim_core` 静态库（不依赖 SDL/Vulkan），材料行为集中在 `MaterialInfo` 表（`materialTable()` / `infoOf()`），`react()` 按材料分派到 `kReactHandlers` 处理器表，`Export.h/cpp` 提供零依赖的 PNG/GIF 编码器；内置 CTest 回归测试（18 组 / 382 checks）：材料表一致性、处理器覆盖、固定时间步长、重力、火花烧结玻璃、玻璃遇冷水淬裂、岩浆汽化、PNG/GIF 往返解码（GIF 含逐帧调色板色差 ≤2、渐变帧色差 ≤24、逐帧延时）、存档往返与确定性、v2 金样字节哈希、v1 旧档读取升级、损坏输入拒绝、随机编辑与逐材料绘制下区块计数不变量。
   - `F3` 显示 `STEP / PUB / CH / CELLS` 性能叠层；暂停且无输入时跳过整帧像素重算，`step()` 复用临时容器。
 - **桌面与网页后期管线、整数倍像素缩放**
   - Vulkan（桌面）和 WebGL2（网页）共用 CPU 像素缓冲，分别以输出宽高的 `1/8` 和 `1/16` 生成冷暖光照与泛光。火焰、岩浆发暖光，电弧、通电导线发冷光。
@@ -198,7 +198,7 @@ rm -rf output              # 清空全部构建产物，下次重新配置即可
 | **`F3`** | 切换性能叠层（单步耗时、发布耗时、活跃/总区块、粒子数） |
 | **`F5`** / **`F9`** | 快速存档 / 快速读档（桌面版 `SDL_GetPrefPath("ParticleSim","ParticleSim")/quick.psim`；网页版 IndexedDB 内的 `/data/quick.psim`，刷新后保留） |
 | **`F6`** | 导出当前画布为 `particlesim.png`（RGBA、透明背景，保留当前视角；桌面版写到用户数据目录，网页版触发浏览器下载） |
-| **`F7`** | 开始 / 停止录制动态 GIF（10 fps，最多 900 帧）：录制中画布右上角闪烁红点 + `REC`，停止时弹出 `GIF SAVED` 并导出 `particlesim.gif` |
+| **`F7`** | 开始 / 停止录制动态 GIF（30 fps，每帧自适应 256 色调色板，最多 1800 帧约 60 秒）：录制中画布右上角闪烁红点 + `REC`，停止时弹出 `GIF SAVED` 并导出 `particlesim.gif` |
 | **`F8`** | 开始 / 停止录制 WebM：录制中同样显示红点 + `REC`，停止时弹出 `WEBM EXPORTING...` → `WEBM SAVED` 并导出 `particlesim.webm`（桌面版需要 PATH 中有 `ffmpeg`，网页版使用浏览器 MediaRecorder 并下载到默认下载目录） |
 | **`Ctrl+Z`** / **`Ctrl+Y`**（或 `Ctrl+Shift+Z`） | 撤销 / 重做最近一次笔画、形状、清空或读档（最多 32 步） |
 | **`C`** | 清空整张画布（可撤销） |
@@ -234,7 +234,7 @@ ParticleSim/
 ├── src/
 │   ├── main.cpp          # SDL3 窗口循环、相机与工具状态机、输入事件映射
 │   ├── ParticleSim.h/cpp # 64x64 无限区块落沙核心、元素与电化学反应、休眠与裁剪调度、PSIM v2 存档
-│   ├── Export.h/cpp      # 无依赖导出编码器：PNG（stored deflate）、动态 GIF（6x6x6+灰阶调色板、LZW）
+│   ├── Export.h/cpp      # 无依赖导出编码器：PNG（stored deflate）、动态 GIF（逐帧中位切分 256 色调色板、LZW）
 │   ├── Hud.h/cpp         # CPU 位图字体、左侧调色盘、顶部工具栏、形状预览与像素对齐网格计算
 │   ├── logger.h          # spdlog 日志配置
 │   └── render/           # Vulkan / WebGL2 渲染后端与共用呈现接口

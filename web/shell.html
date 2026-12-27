@@ -66,7 +66,7 @@
           .find(type => MediaRecorder.isTypeSupported(type));
         if (!mime) return false;
         try {
-          const recorder = new MediaRecorder(canvas.captureStream(10), {mimeType: mime});
+          const recorder = new MediaRecorder(canvas.captureStream(30), {mimeType: mime});
           const chunks = [];
           Module._webmResult = 0;  // 0 = recording/pending, 1 = download triggered, 2 = nothing recorded
           recorder.ondataavailable = event => {

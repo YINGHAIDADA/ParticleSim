@@ -193,8 +193,16 @@ public:
 #ifdef __EMSCRIPTEN__
         if (!webCanvasFocused()) cancelGesture();
 #endif
-        if (m_GifRecording || m_WebmRecording) m_RecordSeconds += deltaTime;
-        else m_RecordSeconds = 0.f;
+        if (m_GifRecording || m_WebmRecording) {
+            m_RecordSeconds += deltaTime;
+            // Capture at 30 Hz of wall-clock time so playback matches what was on screen.
+            // handleExportFrames() resets the accumulator each time it grabs a frame.
+            m_RecordAccum += deltaTime;
+        } else {
+            m_RecordSeconds = 0.f;
+            m_RecordAccum = 0.f;
+            m_DelayDebtCs = 0.f;
+        }
         if (m_ToastRemaining > 0.f) m_ToastRemaining = std::max(0.f, m_ToastRemaining - deltaTime);
 #ifdef __EMSCRIPTEN__
         pollWebmDownload();
@@ -330,10 +338,14 @@ private:
     std::ofstream m_WebmRaw;
     std::string m_WebmRawPath;
     int m_WebmFrames = 0;
-    uint32_t m_RecordLastFrame = 0;
-    static constexpr int kExportFps = 10;
-    static constexpr int kExportFrameStep = 6;  // 60 Hz fixed step / 6 = 10 captured frames per second
-    static constexpr int kExportFrameDelayCs = 10;
+    float m_RecordAccum = 0.f;
+    float m_DelayDebtCs = 0.f;  // fractional GIF centiseconds carried between frames
+    static constexpr int kExportFps = 30;
+    static constexpr float kCaptureInterval = 1.f / float(kExportFps);
+    // Grab a frame slightly before the nominal interval so display ticks of 16.7 ms still
+    // land on every second tick (2 x 16.7 ms = 33.4 ms >= 0.8 x 33.33 ms) instead of
+    // slipping to every third tick.
+    static constexpr float kCaptureTolerance = 0.8f;
     std::vector<std::vector<uint8_t>> m_Undo;
     std::vector<std::vector<uint8_t>> m_Redo;
     static constexpr size_t kHistoryLimit = 32;
@@ -533,7 +545,7 @@ private:
         }
         const int width = m_Simulation->width() - hudWidth();
         const int height = m_Simulation->height() - toolbarHeight();
-        m_Gif = std::make_unique<psim::GifEncoder>(width, height, kExportFrameDelayCs);
+        m_Gif = std::make_unique<psim::GifEncoder>(width, height, 3);  // 3 cs default; frames pass their real delay
         if (!m_Gif->valid()) {
             m_Gif.reset();
             setNotice("gif failed");
@@ -541,7 +553,7 @@ private:
             return;
         }
         m_GifRecording = true;
-        m_RecordLastFrame = m_Simulation->frame() - kExportFrameStep;
+        m_RecordAccum = kCaptureInterval;  // grab the first frame on the next tick
         setNotice("gif recording: F7 stops");
         showToast("GIF RECORDING - F7 STOPS");
     }
@@ -610,7 +622,7 @@ private:
         m_WebmRecording = true;
         m_WebmNative = false;
         m_WebmFrames = 0;
-        m_RecordLastFrame = m_Simulation->frame() - kExportFrameStep;
+        m_RecordAccum = kCaptureInterval;
         setNotice("webm recording: F8 stops");
         showToast("WEBM RECORDING - F8 STOPS");
 #endif
@@ -683,13 +695,19 @@ private:
         }
         const bool capturing = m_GifRecording || (m_WebmRecording && !m_WebmNative);
         if (!capturing) return;
-        const uint32_t frame = m_Simulation->frame();
-        if (frame - m_RecordLastFrame < uint32_t(kExportFrameStep)) return;
+        if (m_RecordAccum < kCaptureInterval * kCaptureTolerance) return;
+        const float elapsed = m_RecordAccum;
+        m_RecordAccum = 0.f;  // drop the backlog: the next interval is measured from this capture
+        // GIF delay = real time since the previous capture in centiseconds. The fractional
+        // part is carried in m_DelayDebtCs, so frames at ~33 ms alternate 3/4 cs and the
+        // long-term playback speed stays exact (~30 fps) instead of running fast.
+        m_DelayDebtCs = std::min(m_DelayDebtCs + elapsed * 100.f, 100.f);
+        const int delayCs = std::clamp(int(std::lround(m_DelayDebtCs)), 2, 100);
+        m_DelayDebtCs = std::clamp(m_DelayDebtCs - float(delayCs), -100.f, 100.f);
         if (!published) m_Simulation->publish();  // no fresh publish this tick: refresh the clean buffer
         const ExportFrame image = captureCanvas();
-        m_RecordLastFrame = frame;
         if (m_GifRecording && m_Gif) {
-            if (!m_Gif->addFrame(image.rgba)) stopGifRecording(true);  // frame budget reached: save what we have
+            if (!m_Gif->addFrame(image.rgba, delayCs)) stopGifRecording(true);  // frame budget reached: save what we have
         } else if (m_WebmRecording && !m_WebmNative) {
 #ifndef __EMSCRIPTEN__
             std::vector<uint8_t> opaque(image.rgba.size());

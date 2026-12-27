@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <iterator>
+#include <limits>
 
 namespace psim {
 namespace {
@@ -12,6 +13,7 @@ namespace {
 constexpr uint32_t kGifHashSize = 8192;
 constexpr uint32_t kGifEmptyKey = 0xFFFFFFFFu;
 constexpr int kGifMaxCode = 4096;
+constexpr int kGifColorBins = 32 * 32 * 32;  // 5 bits per channel
 
 void appendBe32(std::vector<uint8_t>& out, uint32_t value) {
     out.push_back(uint8_t((value >> 24) & 0xFFu));
@@ -65,6 +67,11 @@ void appendPngChunk(std::vector<uint8_t>& out, const char type[4], std::span<con
     out.insert(out.end(), type, type + 4);
     out.insert(out.end(), data.begin(), data.end());
     appendBe32(out, crc32(std::span<const uint8_t>(out.data() + crcStart, out.size() - crcStart)));
+}
+
+// Straight-alpha RGBA pixel composited over the opaque export background -> RGB bytes.
+inline uint32_t compositeChannel(uint8_t channel, uint32_t alpha, uint8_t background) {
+    return (uint32_t(channel) * alpha + uint32_t(background) * (255u - alpha) + 127u) / 255u;
 }
 
 }  // namespace
@@ -134,10 +141,9 @@ void compositeOverBackground(std::span<const uint8_t> rgba, std::span<uint8_t> o
         const uint8_t* src = rgba.data() + i * 4;
         uint8_t* dst = outRgba.data() + i * 4;
         const uint32_t alpha = src[3];
-        const uint32_t keep = 255u - alpha;
-        dst[0] = uint8_t((uint32_t(src[0]) * alpha + uint32_t(kExportBackground[0]) * keep + 127u) / 255u);
-        dst[1] = uint8_t((uint32_t(src[1]) * alpha + uint32_t(kExportBackground[1]) * keep + 127u) / 255u);
-        dst[2] = uint8_t((uint32_t(src[2]) * alpha + uint32_t(kExportBackground[2]) * keep + 127u) / 255u);
+        dst[0] = uint8_t(compositeChannel(src[0], alpha, kExportBackground[0]));
+        dst[1] = uint8_t(compositeChannel(src[1], alpha, kExportBackground[1]));
+        dst[2] = uint8_t(compositeChannel(src[2], alpha, kExportBackground[2]));
         dst[3] = 255;
     }
 }
@@ -149,7 +155,13 @@ GifEncoder::GifEncoder(int width, int height, int delayCentiseconds)
     if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return;
     if (delayCentiseconds < 1 || delayCentiseconds > 65535) return;
     m_valid = true;
-    m_indices.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
+    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    m_rgb.resize(pixels * 3);
+    m_indices.resize(pixels);
+    m_bins.assign(kGifColorBins, ColorBin{});
+    m_nearest.assign(kGifColorBins, int16_t(-1));
+    m_order.reserve(4096);
+    m_palette.assign(256 * 3, 0);
     m_block.reserve(256);
     m_keys.assign(kGifHashSize, kGifEmptyKey);
     m_codes.assign(kGifHashSize, 0);
@@ -161,27 +173,10 @@ void GifEncoder::writeHeader() {
     m_out.insert(m_out.end(), kMagic, kMagic + 6);
     appendLe16(m_out, uint16_t(m_width));
     appendLe16(m_out, uint16_t(m_height));
-    m_out.push_back(0xF7);  // global colour table present, 256 entries, 8-bit colour resolution
-    m_out.push_back(0);     // background colour index
-    m_out.push_back(0);     // pixel aspect ratio (unspecified)
-
-    // Fixed palette: entries 0..215 are a 6x6x6 RGB cube (51 per step), entries
-    // 216..255 are a 40-step grey ramp for neutrals (background, smoke, steam, glass).
-    for (int r = 0; r < 6; ++r) {
-        for (int g = 0; g < 6; ++g) {
-            for (int b = 0; b < 6; ++b) {
-                m_out.push_back(uint8_t(r * 51));
-                m_out.push_back(uint8_t(g * 51));
-                m_out.push_back(uint8_t(b * 51));
-            }
-        }
-    }
-    for (int i = 0; i < 40; ++i) {
-        const uint8_t grey = uint8_t((i * 255 + 19) / 39);
-        m_out.push_back(grey);
-        m_out.push_back(grey);
-        m_out.push_back(grey);
-    }
+    // No global colour table (each frame carries its own local table), 8-bit colour resolution.
+    m_out.push_back(0x70);
+    m_out.push_back(0);  // background colour index (unused: every frame covers the full canvas)
+    m_out.push_back(0);  // pixel aspect ratio (unspecified)
 
     // NETSCAPE2.0 application extension: loop forever.
     static constexpr uint8_t kLoop[] = {
@@ -189,6 +184,157 @@ void GifEncoder::writeHeader() {
         0x03, 0x01, 0x00, 0x00, 0x00,
     };
     m_out.insert(m_out.end(), std::begin(kLoop), std::end(kLoop));
+}
+
+void GifEncoder::computeBox(ColorBox& box) const {
+    box.count = 0;
+    box.sumR = box.sumG = box.sumB = 0;
+    box.minR = box.minG = box.minB = 255;
+    box.maxR = box.maxG = box.maxB = 0;
+    for (int i = box.begin; i < box.end; ++i) {
+        const ColorBin& bin = m_bins[static_cast<size_t>(m_order[static_cast<size_t>(i)])];
+        box.count += bin.count;
+        box.sumR += bin.sumR;
+        box.sumG += bin.sumG;
+        box.sumB += bin.sumB;
+        box.minR = std::min(box.minR, bin.cr);
+        box.maxR = std::max(box.maxR, bin.cr);
+        box.minG = std::min(box.minG, bin.cg);
+        box.maxG = std::max(box.maxG, bin.cg);
+        box.minB = std::min(box.minB, bin.cb);
+        box.maxB = std::max(box.maxB, bin.cb);
+    }
+}
+
+void GifEncoder::buildPalette(std::span<const uint8_t> rgba) {
+    const size_t pixels = m_indices.size();
+    for (ColorBin& bin : m_bins) bin = ColorBin{};
+
+    // 1) Composite over the background and histogram the result in 5-5-5 bins.
+    for (size_t i = 0; i < pixels; ++i) {
+        const uint8_t* src = rgba.data() + i * 4;
+        const uint32_t alpha = src[3];
+        const uint32_t r = compositeChannel(src[0], alpha, kExportBackground[0]);
+        const uint32_t g = compositeChannel(src[1], alpha, kExportBackground[1]);
+        const uint32_t b = compositeChannel(src[2], alpha, kExportBackground[2]);
+        m_rgb[i * 3 + 0] = uint8_t(r);
+        m_rgb[i * 3 + 1] = uint8_t(g);
+        m_rgb[i * 3 + 2] = uint8_t(b);
+        ColorBin& bin = m_bins[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+        ++bin.count;
+        bin.sumR += r;
+        bin.sumG += g;
+        bin.sumB += b;
+    }
+
+    m_order.clear();
+    for (int index = 0; index < kGifColorBins; ++index) {
+        ColorBin& bin = m_bins[static_cast<size_t>(index)];
+        if (bin.count == 0) continue;
+        bin.cr = uint8_t((bin.sumR + bin.count / 2) / bin.count);
+        bin.cg = uint8_t((bin.sumG + bin.count / 2) / bin.count);
+        bin.cb = uint8_t((bin.sumB + bin.count / 2) / bin.count);
+        m_order.push_back(index);
+    }
+
+    // 2) Median cut: repeatedly split the box with the largest (range * population) score
+    //    along its widest channel until 256 boxes exist or nothing can be split further.
+    std::vector<ColorBox> boxes;
+    boxes.reserve(256);
+    ColorBox root;
+    root.begin = 0;
+    root.end = int(m_order.size());
+    computeBox(root);
+    boxes.push_back(root);
+    while (boxes.size() < 256) {
+        int best = -1;
+        int bestChannel = 0;
+        uint64_t bestScore = 0;
+        for (int i = 0; i < int(boxes.size()); ++i) {
+            const ColorBox& box = boxes[static_cast<size_t>(i)];
+            if (box.end - box.begin < 2) continue;
+            const int rangeR = box.maxR - box.minR;
+            const int rangeG = box.maxG - box.minG;
+            const int rangeB = box.maxB - box.minB;
+            const int range = std::max(rangeR, std::max(rangeG, rangeB));
+            const int channel = (rangeR >= rangeG && rangeR >= rangeB) ? 0 : (rangeG >= rangeB ? 1 : 2);
+            const uint64_t score = uint64_t(range + 1) * box.count;
+            if (score > bestScore) {
+                bestScore = score;
+                best = i;
+                bestChannel = channel;
+            }
+        }
+        if (best < 0) break;
+
+        const ColorBox box = boxes[static_cast<size_t>(best)];
+        const auto channelOf = [&](int binIndex) -> uint8_t {
+            const ColorBin& bin = m_bins[static_cast<size_t>(binIndex)];
+            return bestChannel == 0 ? bin.cr : (bestChannel == 1 ? bin.cg : bin.cb);
+        };
+        std::sort(m_order.begin() + box.begin, m_order.begin() + box.end, [&](int lhs, int rhs) {
+            const uint8_t lv = channelOf(lhs);
+            const uint8_t rv = channelOf(rhs);
+            if (lv != rv) return lv < rv;
+            return lhs < rhs;  // deterministic tie-break
+        });
+        const uint32_t half = box.count / 2;
+        uint32_t accumulated = 0;
+        int split = box.end - 1;
+        for (int i = box.begin; i < box.end - 1; ++i) {
+            accumulated += m_bins[static_cast<size_t>(m_order[static_cast<size_t>(i)])].count;
+            if (accumulated >= half) {
+                split = i + 1;
+                break;
+            }
+        }
+        split = std::clamp(split, box.begin + 1, box.end - 1);
+        ColorBox left;
+        left.begin = box.begin;
+        left.end = split;
+        ColorBox right;
+        right.begin = split;
+        right.end = box.end;
+        computeBox(left);
+        computeBox(right);
+        boxes[static_cast<size_t>(best)] = left;
+        boxes.push_back(right);
+    }
+
+    // 3) Palette = average colour of each box. Pad unused entries with the last colour.
+    for (size_t i = 0; i < 256; ++i) {
+        const ColorBox& box = boxes[std::min(i, boxes.size() - 1)];
+        m_palette[i * 3 + 0] = uint8_t((box.sumR + box.count / 2) / box.count);
+        m_palette[i * 3 + 1] = uint8_t((box.sumG + box.count / 2) / box.count);
+        m_palette[i * 3 + 2] = uint8_t((box.sumB + box.count / 2) / box.count);
+    }
+
+    // 4) Map every pixel to its nearest palette colour. The nearest entry is computed once
+    //    per occupied 5-5-5 bin and cached, so the O(256) search runs only for seen colours.
+    std::fill(m_nearest.begin(), m_nearest.end(), int16_t(-1));
+    for (size_t i = 0; i < pixels; ++i) {
+        const uint8_t r = m_rgb[i * 3 + 0];
+        const uint8_t g = m_rgb[i * 3 + 1];
+        const uint8_t b = m_rgb[i * 3 + 2];
+        const int binIndex = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        int16_t& cached = m_nearest[static_cast<size_t>(binIndex)];
+        if (cached < 0) {
+            int bestIndex = 0;
+            uint32_t bestDistance = std::numeric_limits<uint32_t>::max();
+            for (int p = 0; p < 256; ++p) {
+                const int dr = int(r) - int(m_palette[size_t(p) * 3 + 0]);
+                const int dg = int(g) - int(m_palette[size_t(p) * 3 + 1]);
+                const int db = int(b) - int(m_palette[size_t(p) * 3 + 2]);
+                const uint32_t distance = uint32_t(dr * dr + dg * dg + db * db);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    bestIndex = p;
+                }
+            }
+            cached = int16_t(bestIndex);
+        }
+        m_indices[i] = uint8_t(cached);
+    }
 }
 
 void GifEncoder::resetDictionary() {
@@ -296,47 +442,28 @@ void GifEncoder::encodeFrame(std::span<const uint8_t> indices) {
     m_out.push_back(0x00);  // zero-length sub-block terminates the image data
 }
 
-bool GifEncoder::addFrame(std::span<const uint8_t> rgba) {
+bool GifEncoder::addFrame(std::span<const uint8_t> rgba, int delayCentiseconds) {
     if (!m_valid || m_finished || m_frames >= kMaxFrames) return false;
-    const size_t pixels = m_indices.size();
-    if (rgba.size() != pixels * 4) return false;
+    if (rgba.size() != m_indices.size() * 4) return false;
+    const int delay = std::clamp(delayCentiseconds < 0 ? m_delay : delayCentiseconds, 1, 65535);
 
-    for (size_t i = 0; i < pixels; ++i) {
-        const uint8_t* src = rgba.data() + i * 4;
-        const uint32_t alpha = src[3];
-        const uint32_t keep = 255u - alpha;
-        const uint32_t r = (uint32_t(src[0]) * alpha + uint32_t(kExportBackground[0]) * keep + 127u) / 255u;
-        const uint32_t g = (uint32_t(src[1]) * alpha + uint32_t(kExportBackground[1]) * keep + 127u) / 255u;
-        const uint32_t b = (uint32_t(src[2]) * alpha + uint32_t(kExportBackground[2]) * keep + 127u) / 255u;
-        // Colour cube index: nearest of 6 levels per channel.
-        const uint32_t r6 = (r * 5u + 127u) / 255u;
-        const uint32_t g6 = (g * 5u + 127u) / 255u;
-        const uint32_t b6 = (b * 5u + 127u) / 255u;
-        uint8_t index = uint8_t(r6 * 36u + g6 * 6u + b6);
-        // Near-neutral pixels use the finer grey ramp instead of the coarse cube.
-        const uint32_t high = std::max(r, std::max(g, b));
-        const uint32_t low = std::min(r, std::min(g, b));
-        if (high - low <= 24u) {
-            const uint32_t mean = (r + g + b) / 3u;
-            index = uint8_t(216u + (mean * 39u + 127u) / 255u);
-        }
-        m_indices[i] = index;
-    }
+    buildPalette(rgba);
 
-    // Graphic Control Extension: disposal = 1 (do not dispose), delay, no transparency.
+    // Graphic Control Extension: disposal = 1 (do not dispose), per-frame delay, no transparency.
     const uint8_t gce[] = {
         0x21, 0xF9, 0x04, 0x04,
-        uint8_t(m_delay & 0xFF), uint8_t((m_delay >> 8) & 0xFF),
+        uint8_t(delay & 0xFF), uint8_t((delay >> 8) & 0xFF),
         0x00, 0x00,
     };
     m_out.insert(m_out.end(), gce, gce + sizeof(gce));
-    // Image Descriptor: whole frame, no local colour table, not interlaced.
+    // Image Descriptor: whole frame, local colour table of 256 entries, not interlaced.
     m_out.push_back(0x2C);
     appendLe16(m_out, 0);
     appendLe16(m_out, 0);
     appendLe16(m_out, uint16_t(m_width));
     appendLe16(m_out, uint16_t(m_height));
-    m_out.push_back(0x00);
+    m_out.push_back(0x87);
+    m_out.insert(m_out.end(), m_palette.begin(), m_palette.end());
     m_out.push_back(8);  // LZW minimum code size
     encodeFrame(m_indices);
     ++m_frames;
