@@ -155,7 +155,7 @@ private:
     void setCell(int x, int y, Material material);
     void updateCell(int x, int y);
     bool react(int x, int y);
-    bool reactPrelude(int x, int y);
+    bool reactPrelude(Cell& self, int x, int y);
     static bool conducts(const Cell& cell);
     bool trySwap(int x, int y, int nx, int ny);
     bool drop(int x, int y, int maxDistance);
@@ -193,6 +193,8 @@ private:
     bool neighborAt(int x, int y, int direction, int& nx, int& ny) const;
     bool inBounds(int x, int y) const;
     bool keepsAwake(const Cell& cell) const;
+    static bool heatSource(const Cell& cell);
+    void markHeatAt(int x, int y);
     void account(int x, int y, Material oldId, Material newId);
     void touch(int x, int y);
     void discardEmptyChunks();
@@ -220,6 +222,9 @@ private:
         bool restless = false;
         bool woken = false;
         bool hasCharge = false;
+        // Conservative summary: true when the chunk may hold a cell that nearestHeat() /
+        // smolderHeat() treat as a heat source. Cleared only by an exact rescan in step().
+        bool hasHeat = false;
     };
 
     ChunkKey chunkKey(int x, int y) const;
@@ -230,6 +235,16 @@ private:
     Cell& at(int x, int y);
     const Cell& at(int x, int y) const;
     void stepElectricity(int minX, int minY, int maxX, int maxY);
+    // Window reader for heat-source scans: a 13x13 window around a cell touches at most
+    // two chunks per axis, so their pointers are resolved once instead of one hash lookup
+    // per scanned cell. Cells in missing chunks read as absent (Empty), like peek().
+    struct HeatReader {
+        const Chunk* chunks[2][2] = {};
+        int originX = 0;
+        int originY = 0;
+    };
+    void loadHeatReader(int x, int y, HeatReader& reader) const;
+    static const Cell* heatCell(const HeatReader& reader, int x, int y);
     void wakeAround(ChunkKey key);
     bool hasSupport(ChunkKey key) const;
     void cullBelow(int maxChunkY);

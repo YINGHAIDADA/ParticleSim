@@ -5,7 +5,7 @@
 ## 0. 本轮已完成（P0 主体 + P1 性能基础）
 
 ### 0.1 固定时间步长、变速与单步
-- [x] `ParticleSimulator::update()` 改为 60Hz 固定步长累加器：单帧时长钳制在 `0.25s`，每帧最多补 `8` 步，超出预算的积压丢弃，避免卡顿后的"死亡螺旋"。
+- [x] `ParticleSimulator::update()` 改为 60Hz 固定步长累加器：单帧时长钳制在 `0.25s`，每帧最多 `8` 步，超出预算的积压丢弃。（2026-12-27 修正：补帧循环新增 **12ms 墙钟时间盒**——本帧模拟耗时达到 12ms 即停止补帧，并把积压限制在一帧以内；修复本提交引入的重场景死亡螺旋：约 80k 粒子（沙+水+盐）场景 `a97be58` 33.9 ms/帧 → `8023b3f` 244.6 ms/帧（每帧补满 8 步）→ 修复后 34.0 ms/帧；100k 混合重场景 `8023b3f` 约 360 ms/帧 → 修复后 47 ms/帧。`4×` 轻载仍 4 步/帧、`update(10s)` 仍封顶 8 步，原有测试语义不变。）
 - [x] 速度档位 `0.25× / 0.5× / 1× / 2× / 4×`（`setSpeed` / `changeSpeed`），`dt × speed` 同时驱动模拟与开场时间线。
 - [x] `stepOnce()` 在暂停时也能精确推进一帧（`N` 键）；`update()` 返回本次是否跑了步，供渲染脏标记使用。
 - [x] 验收：`particlesim_tests` 的 `fixed timestep and speed`、`gravity and pause` 用例。
@@ -37,6 +37,12 @@ ctest --test-dir output/headless-debug --output-on-failure
 - [x] 脏标记渲染：主循环只在「模拟推进 / 视角变化 / 内容修改 / 形状预览」时调用 `publish()`；暂停且无输入时跳过整帧像素重算。
 - [x] 记录 `lastStepMs()` / `lastPublishMs()`；`F3` 性能叠层显示 `STEP / PUB / CH 活跃/总数 / CELLS`。
 - [x] 调色盘补齐 `Glass` 与 `Gas`，共 18 种可选材料。
+
+### 0.5 性能修复（2026-12-27）
+
+- [x] **修复固定步长补帧的重场景“死亡螺旋”**（`8023b3f` 引入）：`update()` 每次最多 8 步的补帧循环在单步耗时接近/超过 16.7ms 时会正反馈放大到每帧补满 8 步。改为 12ms 墙钟时间盒——本帧步进耗时达到 12ms 即停止补帧，积压限制在一帧内；轻/中负载仍可补帧保持实时（30fps 每帧 2 步、4× 轻载 4 步/帧），重场景退化为每帧 1 步（慢动作但不卡顿）。实测：~80k 沙/水/盐 33.9ms/帧（`a97be58`）→ 244.6ms/帧（`8023b3f`）→ 34.0ms/帧（修复后）；~100k 混合重场景 8023b3f 约 360ms/帧 → 修复后 47ms/帧。
+- [x] **消除 `react()` 拆分后的重复区块查找**（`51d5877` 引入）：`reactPrelude()`、`react()` 与处理器原先各自 `at(x,y)` 一次；改为 `react()` 只查一次并把 `Cell&` 传入 `reactPrelude(Cell&,int,int)` 与 `ReactHandlers::Fn = bool(*)(ParticleSimulator&,int,int,Cell&)`。100k 全沙 1× 单步 3.03ms → 2.59ms（`a97be58` 为 2.80ms）。
+- [x] **消除木头/水每步的 13×13 热源邻域哈希风暴**（自 `631f348` 起存在的固有热点）：`smolderHeat()`（每个木头/油/植物每步）与 `nearestHeat()`（每个水每步）对窗口内 169 格逐格调用 `at()`，每次都是一次 `unordered_map` 查找；轮廓采样显示木头场景约 98% 的 `update()` 时间耗在 `smolderHeat → findChunk`。修复：新增 `HeatReader` 一次解析窗口覆盖的至多 2×2 个区块并直接读 `cells`（缺失区块等价于 Empty）；新增 `Chunk::hasHeat` 保守摘要（`become`/`setCell`/`moveCell`/`heatFuel`/`reactMetal`/`stepElectricity`/`explode` 置位，`step()` 末尾对置位区块精确重扫，`loadState` 时按载入内容计算），窗口内无任何 `hasHeat` 区块时两函数 O(1) 早退。实测单步：8 笔木头（radius 8，空世界）30.7ms → **1.9ms**；8 笔木头 + ~10 万沙 36.0ms → **8.9ms**；24 笔木头（radius 16）+ 沙 92.0ms → **10.8ms**；~100k 沙/水/盐混合 49.3ms → **8.5ms**。正确性：4 组火焰/岩浆/金属/爆炸/混合场景各 240–300 步的存档哈希与修改前逐字节一致，另有 4 个随机种子 × 420 次随机绘制/步进的差分模糊测试结果完全一致；`particlesim_tests` 18 组 / 376 checks 全绿。
 
 ## 1. 下一阶段（P1）
 
@@ -74,8 +80,8 @@ ctest --test-dir output/headless-debug --output-on-failure
   - 完成：`MaterialInfo` / `Phase` / `BlastKind` / `AwakeKind` / `LifeKind` 与 `infoOf()` / `materialTable()` 公开在 `ParticleSim.h`；`dissolves` 布尔改为 `dissolvesInto`（`Material::Count` 表示不溶）；旧常量 `kOilIgnition` / `kWoodIgnition` / `kPlantIgnition` / `kBake` 已删除，`heatFuel`、`smolder`、`react*`、`radiate`、`publish` 全部改读表；电导判定统一走 `conducts()`（Metal 恒导通，液体需 `life >= kBrineThreshold`）。`freezeAt` 目前全为 0（现有热模型没有凝固路径），留给后续温度场。
   - 改动：`src/ParticleSim.cpp`（表与读取点）。
   - 验收：`particlesim_tests` 原有 10 组全绿；新增 `material table consistency` 用例：`std::size(kMaterials) == Material::Count`、名称非空且唯一、`conductivity > 0` 仅 Metal/盐水类、`boilAt > 0` 仅液体、`blast/awake/life` 与 `phase` 组合合法。
-- [x] **1.5.2 `react()` 拆成按材料的处理器**：新增 `using ReactFn = bool (*)(ParticleSimulator&, int, int);` 与按 `Material` 索引的 `constexpr ReactFn kReactHandlers[]`；公共前置（寿命衰减、蒸汽凝结、水冷却）留在一个小的 `reactPrelude()`，然后 `return handler ? handler(*this, x, y) : false;`。每个材料一个 `reactXxx()`，现有的 `usesLife` 等表驱动标志继续生效。
-  - 完成：处理器为 `ReactHandlers::sand/water/salt/…`（`friend struct ReactHandlers`，静态函数签名与 `ReactFn` 一致），表上有 `static_assert(std::size(kReactHandlers) == Material::Count)`；`react()` 现为 6 行；`ParticleSimulator::hasReactHandler()` 供测试查询。
+- [x] **1.5.2 `react()` 拆成按材料的处理器**：新增 `ReactHandlers::Fn = bool (*)(ParticleSimulator&, int, int, Cell&)`（`using ReactFn = ReactHandlers::Fn;`）与按 `Material` 索引的 `constexpr ReactFn kReactHandlers[]`；公共前置（寿命衰减、蒸汽凝结、水冷却）留在 `reactPrelude(Cell&, int, int)`，然后 `return handler ? handler(*this, x, y, self) : false;`。每个材料一个 `reactXxx()`，现有的 `usesLife` 等表驱动标志继续生效。
+  - 完成：处理器为 `ReactHandlers::sand/water/salt/…`（`friend struct ReactHandlers`，静态函数签名与 `ReactFn` 一致），表上有 `static_assert(std::size(kReactHandlers) == Material::Count)`；`react()` 现为 6 行；`ParticleSimulator::hasReactHandler()` 供测试查询。2026-12-27 性能修复：拆分初期 `reactPrelude()`、`react()`、处理器各自调用一次 `at(x,y)`（每次都是一次区块哈希查找），100k 全沙场景单步 2.72ms（`8023b3f`）→ 3.03ms；改为 `react()` 只查一次并把 `Cell&` 传给 prelude 与处理器后回到 2.59ms（`a97be58` 为 2.80ms）。
   - 改动：`src/ParticleSim.cpp`、`src/ParticleSim.h`（私有成员函数声明）。
   - 验收：原有 10 组全绿；`react()` 函数体 < 120 行（当前约 400 行）；新增 `react handlers cover every material` 用例：除 `Empty` 外每个材料处理器非空，`Empty` 为空。
 - [x] **1.5.3 材料元数据一致性测试**：`tests/test_particlesim.cpp` 增加 `material table consistency` 与「随机画笔后每种新材料的 `checkInvariants`」冒烟。

@@ -158,6 +158,11 @@ constexpr float kFixedStep = 1.f / 60.f;
 constexpr float kStepEpsilon = 1e-6f;
 constexpr float kMaxFrameDelta = 0.25f;
 constexpr int kMaxStepsPerUpdate = 8;
+// Wall-clock time update() may spend running catch-up steps in one call. A step that takes
+// longer than this leaves no room for a second one, so a heavy scene degrades to one step
+// per frame (slow motion) instead of making every frame longer and scheduling even more
+// catch-up steps (the fixed-timestep "spiral of death").
+constexpr double kUpdateStepBudgetMs = 12.0;
 constexpr float kSpeedSteps[] = {0.25f, 0.5f, 1.f, 2.f, 4.f};
 
 }  // namespace
@@ -170,14 +175,20 @@ bool ParticleSimulator::update(float deltaTime) {
 
     bool stepped = false;
     int budget = kMaxStepsPerUpdate;
+    const auto started = std::chrono::steady_clock::now();
     while (m_time + kStepEpsilon >= kFixedStep && budget > 0) {
         playIntro();
         step();
         m_time -= kFixedStep;
         --budget;
         stepped = true;
+        if (budget > 0) {
+            const double spentMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            if (spentMs >= kUpdateStepBudgetMs) break;
+        }
     }
-    // Drop backlog beyond the per-frame budget so a long stall cannot spiral.
+    // Drop backlog beyond one fixed step: once a frame overran, catching up would only make
+    // the next frame longer.
     if (m_time < 0.f) m_time = 0.f;
     if (m_time > kFixedStep) m_time = kFixedStep;
     return stepped;
@@ -526,6 +537,16 @@ void ParticleSimulator::step() {
         chunk.dirty = false;
         chunk.restless = false;
         chunk.woken = false;
+        if (chunk.hasHeat) {
+            bool hot = false;
+            for (const Cell& cell : chunk.cells) {
+                if (heatSource(cell)) {
+                    hot = true;
+                    break;
+                }
+            }
+            chunk.hasHeat = hot;
+        }
     }
 
     cullBelow(maxY);
@@ -807,6 +828,7 @@ void ParticleSimulator::setCell(int x, int y, Material material) {
     cell.oilSoak = 0;
     cell.burn = 0;
     account(x, y, old, material);
+    if (heatSource(cell)) markHeatAt(x, y);
 }
 
 void ParticleSimulator::updateCell(int x, int y) {
@@ -872,8 +894,7 @@ void ParticleSimulator::updateCell(int x, int y) {
     throw std::logic_error("unhandled phase " + std::to_string(int(unhandled)));
 }
 
-bool ParticleSimulator::reactPrelude(int x, int y) {
-    Cell& self = at(x, y);
+bool ParticleSimulator::reactPrelude(Cell& self, int x, int y) {
     if (self.id == Material::Water && self.heat > 0 && (m_frame & 7u) == 0) {
         --self.heat;
     }
@@ -940,19 +961,19 @@ bool ParticleSimulator::conducts(const Cell& cell) {
 // so each handler works on Cell and the private helpers directly.
 struct ReactHandlers {
     using Cell = ParticleSimulator::Cell;
+    // Handler signature: simulation, cell position, and the already-resolved cell.
+    using Fn = bool (*)(ParticleSimulator&, int, int, Cell&);
 
-    static bool smoke(ParticleSimulator&, int, int) { return false; }
-    static bool steam(ParticleSimulator&, int, int) { return false; }  // condensation lives in reactPrelude
-    static bool gunpowder(ParticleSimulator&, int, int) { return false; }  // detonated by heat sources
+    static bool smoke(ParticleSimulator&, int, int, Cell&) { return false; }
+    static bool steam(ParticleSimulator&, int, int, Cell&) { return false; }  // condensation lives in reactPrelude
+    static bool gunpowder(ParticleSimulator&, int, int, Cell&) { return false; }  // detonated by heat sources
 
-    static bool sand(ParticleSimulator& sim, int x, int y) {
-        Cell& self = sim.at(x, y);
+    static bool sand(ParticleSimulator& sim, int x, int y, Cell& self) {
         if (self.life > 0 && (sim.m_frame & 3u) == 0) --self.life;
         return false;
     }
 
-    static bool water(ParticleSimulator& sim, int x, int y) {
-        Cell& self = sim.at(x, y);
+    static bool water(ParticleSimulator& sim, int x, int y, Cell& self) {
         const MaterialInfo& waterInfo = infoOf(Material::Water);
         for (int i = 0; i < 4; ++i) {
             int nx = 0;
@@ -1038,8 +1059,7 @@ struct ReactHandlers {
         return false;
     }
 
-    static bool salt(ParticleSimulator& sim, int x, int y) {
-        Cell& self = sim.at(x, y);
+    static bool salt(ParticleSimulator& sim, int x, int y, Cell& self) {
         for (int i = 0; i < 4; ++i) {
             int nx = 0;
             int ny = 0;
@@ -1059,8 +1079,7 @@ struct ReactHandlers {
         return false;
     }
 
-    static bool acid(ParticleSimulator& sim, int x, int y) {
-        Cell& self = sim.at(x, y);
+    static bool acid(ParticleSimulator& sim, int x, int y, Cell& self) {
         if (self.life > 0 && (sim.rnd() & 3u) == 0) --self.life;
         int nx = 0;
         int ny = 0;
@@ -1092,15 +1111,13 @@ struct ReactHandlers {
         return false;
     }
 
-    static bool oil(ParticleSimulator& sim, int x, int y) {
-        Cell& self = sim.at(x, y);
+    static bool oil(ParticleSimulator& sim, int x, int y, Cell& self) {
         if (self.burn > 0) return sim.burnFuel(self, x, y);
         if (sim.smolder(x, y)) return true;
         return false;
     }
 
-    static bool wood(ParticleSimulator& sim, int x, int y) {
-        Cell& self = sim.at(x, y);
+    static bool wood(ParticleSimulator& sim, int x, int y, Cell& self) {
         sim.wickWood(self, x, y);
         if (self.burn > 0) return sim.burnFuel(self, x, y);
         if (sim.smolder(x, y)) return true;
@@ -1125,8 +1142,7 @@ struct ReactHandlers {
         return false;
     }
 
-    static bool plant(ParticleSimulator& sim, int x, int y) {
-        Cell& self = sim.at(x, y);
+    static bool plant(ParticleSimulator& sim, int x, int y, Cell& self) {
         if (sim.smolder(x, y)) return true;
         const bool leaf = self.shade >= 200;
         const bool tip = y == 0 ||
@@ -1142,8 +1158,7 @@ struct ReactHandlers {
         return false;
     }
 
-    static bool ember(ParticleSimulator& sim, int x, int y) {
-        const Cell& self = sim.at(x, y);
+    static bool ember(ParticleSimulator& sim, int x, int y, Cell& self) {
         if (self.life <= 22) {
             constexpr int kLandingOrder[] = {2, 0, 1, 3};
             for (int direction : kLandingOrder) {
@@ -1172,22 +1187,20 @@ struct ReactHandlers {
         return false;
     }
 
-    static bool fire(ParticleSimulator& sim, int x, int y) {
+    static bool fire(ParticleSimulator& sim, int x, int y, Cell& self) {
         if (detonateGunpowderAround(sim, x, y)) return true;
-        const Cell& self = sim.at(x, y);
         if (!self.oilFlame) sim.radiate(x, y, 3, 4);
         else if (((sim.m_frame + self.shade) & 1u) == 0) sim.radiate(x, y, 2, 2);
         return false;
     }
 
-    static bool lava(ParticleSimulator& sim, int x, int y) {
+    static bool lava(ParticleSimulator& sim, int x, int y, Cell& self) {
         if (detonateGunpowderAround(sim, x, y)) return true;
         sim.radiate(x, y, 6, 6);
         return false;
     }
 
-    static bool stone(ParticleSimulator& sim, int x, int y) {
-        Cell& self = sim.at(x, y);
+    static bool stone(ParticleSimulator& sim, int x, int y, Cell& self) {
         if (self.life > 0) {
             if ((sim.m_frame & 1u) == 0 && self.life > 0) --self.life;
             sim.radiate(x, y, std::max(1, int(self.life) / 40), 5);
@@ -1195,8 +1208,7 @@ struct ReactHandlers {
         return false;
     }
 
-    static bool metal(ParticleSimulator& sim, int x, int y) {
-        Cell& self = sim.at(x, y);
+    static bool metal(ParticleSimulator& sim, int x, int y, Cell& self) {
         const MaterialInfo& metalInfo = infoOf(Material::Metal);
         int sourceHeat = 0;
         for (int dy = -1; dy <= 1; ++dy) {
@@ -1226,6 +1238,7 @@ struct ReactHandlers {
                         otherMetal.heat = uint8_t(std::min(240, int(otherMetal.heat) + step));
                         sim.touch(x, y);
                         sim.touch(nx, ny);
+                        if (otherMetal.heat > 0) sim.markHeatAt(nx, ny);
                     }
                 }
             }
@@ -1241,12 +1254,12 @@ struct ReactHandlers {
                 sim.touch(x, y);
             }
         }
+        if (self.heat > 0) sim.markHeatAt(x, y);
         if (self.heat >= 90) sim.radiate(x, y, std::max(1, int(self.heat) / 42), 4);
         return false;
     }
 
-    static bool spark(ParticleSimulator& sim, int x, int y) {
-        Cell& self = sim.at(x, y);
+    static bool spark(ParticleSimulator& sim, int x, int y, Cell& self) {
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
@@ -1304,7 +1317,7 @@ struct ReactHandlers {
         return false;
     }
 
-    static bool gas(ParticleSimulator& sim, int x, int y) {
+    static bool gas(ParticleSimulator& sim, int x, int y, Cell& self) {
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
@@ -1319,7 +1332,6 @@ struct ReactHandlers {
                     (nb.id == Material::Metal && (nb.charge > kRefractory || nb.heat >= 180)) ||
                     (nb.id == Material::Water && nb.charge > kRefractory);
                 if (!hot) continue;
-                Cell& self = sim.at(x, y);
                 sim.become(self, x, y, Material::Fire, uint8_t(42 + (sim.rnd() % 32u)));
                 if ((sim.rnd() % 5u) == 0) sim.spawn(x, y - 1, Material::Steam, uint8_t(36 + (sim.rnd() % 24u)));
                 if ((sim.rnd() & 3u) == 0) sim.shove(x, y, 5, 3, 4, false);
@@ -1329,7 +1341,7 @@ struct ReactHandlers {
         return false;
     }
 
-    static bool glass(ParticleSimulator& sim, int x, int y) {
+    static bool glass(ParticleSimulator& sim, int x, int y, Cell& self) {
         for (int i = 0; i < 4; ++i) {
             int nx = 0;
             int ny = 0;
@@ -1345,7 +1357,7 @@ struct ReactHandlers {
 
 namespace {
 
-using ReactFn = bool (*)(ParticleSimulator&, int, int);
+using ReactFn = ReactHandlers::Fn;
 constexpr ReactFn kReactHandlers[] = {
     nullptr,                 // Empty
     &ReactHandlers::sand,    // Sand
@@ -1382,10 +1394,10 @@ bool ParticleSimulator::hasReactHandler(Material material) {
 }
 
 bool ParticleSimulator::react(int x, int y) {
-    if (reactPrelude(x, y)) return true;
-    const Cell& self = at(x, y);
+    Cell& self = at(x, y);  // single chunk lookup per cell and step
+    if (reactPrelude(self, x, y)) return true;
     const ReactFn handler = reactHandler(self.id);
-    return handler != nullptr && handler(*this, x, y);
+    return handler != nullptr && handler(*this, x, y, self);
 }
 
 bool ParticleSimulator::trySwap(int x, int y, int nx, int ny) {
@@ -1416,6 +1428,8 @@ void ParticleSimulator::moveCell(int x, int y, int nx, int ny) {
     if (dst.charge > 0) {
         if (Chunk* chunk = findChunk(nx, ny)) chunk->hasCharge = true;
     }
+    if (heatSource(src)) markHeatAt(x, y);
+    if (heatSource(dst)) markHeatAt(nx, ny);
     account(x, y, srcId, dstId);
     account(nx, ny, dstId, srcId);
 }
@@ -1691,6 +1705,7 @@ void ParticleSimulator::stepElectricity(int minX, int minY, int maxX, int maxY) 
             src.charge = kRefractory;
             if (srcId == Material::Metal && (rnd() & 3u) == 0 && src.heat < 125) ++src.heat;
             if (srcId == Material::Water && (rnd() & 7u) == 0 && src.heat < infoOf(Material::Water).boilAt) ++src.heat;
+            if (srcId == Material::Metal && src.heat > 0) markHeatAt(p.x, p.y);
             touch(p.x, p.y);
 
             bool excitedAny = false;
@@ -1858,8 +1873,46 @@ bool ParticleSimulator::nudge(int& x, int& y, int cx, int cy, int lift, int dist
     return true;
 }
 
+void ParticleSimulator::loadHeatReader(int x, int y, HeatReader& reader) const {
+    const ChunkKey base = chunkKey(x - 6, y - 6);
+    reader.originX = base.x * kChunkSize;
+    reader.originY = base.y * kChunkSize;
+    reader.chunks[0][0] = reader.chunks[0][1] = reader.chunks[1][0] = reader.chunks[1][1] = nullptr;
+    const bool secondX = (x + 6) - reader.originX >= kChunkSize;
+    const bool secondY = (y + 6) - reader.originY >= kChunkSize;
+    for (int row = 0; row <= (secondY ? 1 : 0); ++row) {
+        for (int col = 0; col <= (secondX ? 1 : 0); ++col) {
+            const auto found = m_chunks.find(ChunkKey{base.x + col, base.y + row});
+            if (found != m_chunks.end()) reader.chunks[row][col] = found->second.get();
+        }
+    }
+}
+
+const ParticleSimulator::Cell* ParticleSimulator::heatCell(const HeatReader& reader, int x, int y) {
+    const int rx = x - reader.originX;
+    const int ry = y - reader.originY;
+    if (rx < 0 || ry < 0 || rx >= 2 * kChunkSize || ry >= 2 * kChunkSize) return nullptr;
+    const int col = rx >= kChunkSize ? 1 : 0;
+    const int row = ry >= kChunkSize ? 1 : 0;
+    const Chunk* chunk = reader.chunks[row][col];
+    if (chunk == nullptr) return nullptr;
+    return &chunk->cells[(ry - row * kChunkSize) * kChunkSize + (rx - col * kChunkSize)];
+}
+
 int ParticleSimulator::nearestHeat(int x, int y) const {
     int closest = 7;
+    HeatReader window;
+    loadHeatReader(x, y, window);
+    bool hot = false;
+    for (int row = 0; row < 2 && !hot; ++row) {
+        for (int col = 0; col < 2; ++col) {
+            if (window.chunks[row][col] != nullptr && window.chunks[row][col]->hasHeat) {
+                hot = true;
+                break;
+            }
+        }
+    }
+    if (!hot) return closest;  // no heat source can exist in the 13x13 window
     for (int dy = -6; dy <= 6; ++dy) {
         for (int dx = -6; dx <= 6; ++dx) {
             const int dist = std::max(std::abs(dx), std::abs(dy));
@@ -1867,7 +1920,9 @@ int ParticleSimulator::nearestHeat(int x, int y) const {
             const int nx = x + dx;
             const int ny = y + dy;
             if (!inBounds(nx, ny)) continue;
-            const Cell& other = at(nx, ny);
+            const Cell* otherPtr = heatCell(window, nx, ny);
+            if (otherPtr == nullptr) continue;  // missing chunk == Empty cell
+            const Cell& other = *otherPtr;
             int reach = 0;
             if (other.id == Material::Lava) reach = 6;
             else if (other.id == Material::Fire) reach = 4;
@@ -1888,13 +1943,27 @@ int ParticleSimulator::nearestHeat(int x, int y) const {
 }
 
 ParticleSimulator::SmolderHeat ParticleSimulator::smolderHeat(int x, int y, bool heatingOil) const {
+    HeatReader window;
+    loadHeatReader(x, y, window);
+    bool hot = false;
+    for (int row = 0; row < 2 && !hot; ++row) {
+        for (int col = 0; col < 2; ++col) {
+            if (window.chunks[row][col] != nullptr && window.chunks[row][col]->hasHeat) {
+                hot = true;
+                break;
+            }
+        }
+    }
+    if (!hot) return {};  // nothing in the 13x13 window can smolder or ignite
     // Let adjacent burning oil drive the fast front, independently of the visible plume.
     int contact = 0;
     for (int i = 0; i < 4; ++i) {
         int nx = 0;
         int ny = 0;
         if (!neighborAt(x, y, i, nx, ny)) continue;
-        const Cell& other = at(nx, ny);
+        const Cell* otherPtr = heatCell(window, nx, ny);
+        if (otherPtr == nullptr) continue;
+        const Cell& other = *otherPtr;
         if (heatingOil && other.oilFlame) continue;
         if (heatingOil && other.id == Material::Oil && other.burn > 0) {
             return {1, int(infoOf(Material::Oil).ignite) / 2};
@@ -1919,7 +1988,9 @@ ParticleSimulator::SmolderHeat ParticleSimulator::smolderHeat(int x, int y, bool
             const int nx = x + dx;
             const int ny = y + dy;
             if (!inBounds(nx, ny)) continue;
-            const Cell& other = at(nx, ny);
+            const Cell* otherPtr = heatCell(window, nx, ny);
+            if (otherPtr == nullptr) continue;  // missing chunk == Empty cell
+            const Cell& other = *otherPtr;
             if (heatingOil && other.oilFlame) continue;
             int reach = 0;
             if (other.id == Material::Lava) reach = 6;
@@ -2043,6 +2114,7 @@ bool ParticleSimulator::heatFuel(Cell& fuel, int x, int y, int gain) {
         if (oil && !oilExposed(x, y)) return false;
         fuel.life = 0;
         fuel.burn = oil ? uint8_t(150 + rnd() % 36u) : uint8_t(kWoodBurnBase + kBurnTicksPerSoak * fuel.oilSoak);
+        markHeatAt(x, y);
         if (oil) emitOilFlame(x, y);
         else spawn(x, y - 1, Material::Fire, 52);
         touch(x, y);
@@ -2148,6 +2220,7 @@ void ParticleSimulator::explode(int cx, int cy) {
             if (cell.id == Material::Metal) {
                 cell.heat = uint8_t(std::min(240, int(cell.heat) + 70));
                 touch(x, y);
+                markHeatAt(x, y);
                 continue;
             }
             if (cell.id == Material::Stone || cell.id == Material::Lava) continue;
@@ -2334,6 +2407,7 @@ void ParticleSimulator::become(Cell& cell, int x, int y, Material material, uint
     cell.shade = uint8_t(rnd() & 255u);
     cell.updated = 1;
     account(x, y, old, material);
+    if (heatSource(cell)) markHeatAt(x, y);
 }
 
 bool ParticleSimulator::neighborAt(int x, int y, int direction, int& nx, int& ny) const {
@@ -2399,6 +2473,26 @@ const ParticleSimulator::Chunk* ParticleSimulator::findChunk(int x, int y) const
     const auto found = m_chunks.find(chunkKey(x, y));
     if (found == m_chunks.end() || !found->second) return nullptr;
     return found->second.get();
+}
+
+bool ParticleSimulator::heatSource(const Cell& cell) {
+    if (cell.burn > 0) return true;
+    switch (cell.id) {
+    case Material::Lava:
+    case Material::Fire:
+    case Material::Ember:
+        return true;
+    case Material::Stone:
+        return cell.life > 0;
+    case Material::Metal:
+        return cell.heat > 0;
+    default:
+        return false;
+    }
+}
+
+void ParticleSimulator::markHeatAt(int x, int y) {
+    if (Chunk* chunk = findChunk(x, y)) chunk->hasHeat = true;
 }
 
 bool ParticleSimulator::keepsAwake(const Cell& cell) const {
@@ -2907,6 +3001,7 @@ bool ParticleSimulator::loadState(std::span<const uint8_t> bytes) {
             if (present) occupied = uint16_t(occupied + run);
             if (present && infoOf(cell.id).phase == Phase::Static) anchors = uint16_t(anchors + run);
             if (cell.charge > 0) hasCharge = true;
+            if (heatSource(cell)) chunk->hasHeat = true;
             for (uint32_t i = 0; i < run; ++i) chunk->cells[filled + i] = cell;
             filled += run;
         }
