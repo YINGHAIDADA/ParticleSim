@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -329,6 +331,113 @@ void testDeterministicAfterRestore() {
     CHECK(b.checkInvariants());
 }
 
+void testMaterialTableConsistency() {
+    const std::span<const MaterialInfo> table = materialTable();
+    CHECK(table.size() == static_cast<size_t>(Material::Count));
+    CHECK(table.size() == 19);
+
+    for (size_t i = 0; i < table.size(); ++i) {
+        const Material material = Material(i);
+        const MaterialInfo& info = table[i];
+        CHECK(&infoOf(material) == &info);
+        const char* name = materialName(material);
+        CHECK(name != nullptr && name[0] != '\0');
+        for (size_t j = 0; j < i; ++j) {
+            if (std::strcmp(name, materialName(Material(j))) == 0) {
+                ++g_failures;
+                std::printf("  FAIL duplicate material name %s\n", name);
+            }
+        }
+
+        // Only Empty is Empty; every real material is heavier than vacuum.
+        CHECK((material == Material::Empty) == (info.phase == Phase::Empty));
+        CHECK((info.phase == Phase::Empty) == (info.density == 0));
+        if (info.phase != Phase::Empty) CHECK(info.density >= 1 && info.density <= 9);
+
+        // Conductivity: Metal always conducts, Water only once brined.
+        if (info.conductivity > 0) CHECK(material == Material::Metal || material == Material::Water);
+        if (material == Material::Metal || material == Material::Water) CHECK(info.conductivity > 0);
+
+        // Phase-transition thresholds only on phases they can apply to.
+        if (info.boilAt > 0) CHECK(info.phase == Phase::Liquid);
+        if (info.meltAt > 0) CHECK(info.phase == Phase::Static || info.phase == Phase::Powder);
+        if (info.freezeAt > 0) CHECK(info.phase == Phase::Liquid);
+        CHECK(info.specificHeat >= 1);
+        if (info.boilAt > 0) CHECK(info.specificHeat > 1);
+
+        // Blast behaviour must match how the material can move.
+        if (info.blast == BlastKind::Liquid) CHECK(info.phase == Phase::Liquid);
+        if (info.blast == BlastKind::Loose) CHECK(info.phase == Phase::Liquid || info.phase == Phase::Powder);
+        if (info.phase == Phase::Gas) CHECK(info.blast == BlastKind::None);
+
+        // Awake policy: Empty never wakes, gases never sleep.
+        if (info.phase == Phase::Empty) CHECK(info.awake == AwakeKind::Never);
+        if (info.phase == Phase::Gas) CHECK(info.awake != AwakeKind::Never);
+
+        // Lifespan curves belong to gases and to powder embers.
+        if (info.life != LifeKind::None) CHECK(info.phase == Phase::Gas || info.phase == Phase::Powder);
+
+        // Dissolved materials turn into a different, real, non-empty material.
+        if (info.dissolvesInto != Material::Count) {
+            CHECK(info.dissolvesInto != material);
+            CHECK(info.dissolvesInto != Material::Empty);
+            CHECK(static_cast<size_t>(info.dissolvesInto) < table.size());
+        }
+
+        // Ignition energy only on the four fuels that heat sources can fire.
+        if (info.ignite > 0) {
+            CHECK(material == Material::Oil || material == Material::Wood ||
+                  material == Material::Plant || material == Material::Gunpowder);
+        }
+    }
+
+    // Out-of-range lookups are rejected, not silently mapped.
+    bool threw = false;
+    try {
+        (void)infoOf(Material::Count);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+void testReactHandlersCoverEveryMaterial() {
+    CHECK(!ParticleSimulator::hasReactHandler(Material::Empty));
+    for (int i = int(Material::Sand); i < int(Material::Count); ++i) {
+        const Material material = Material(i);
+        if (!ParticleSimulator::hasReactHandler(material)) {
+            ++g_failures;
+            std::printf("  FAIL no react handler for %s\n", materialName(material));
+        }
+    }
+    CHECK(!ParticleSimulator::hasReactHandler(Material::Count));
+    CHECK(!ParticleSimulator::hasReactHandler(static_cast<Material>(255)));
+}
+
+void testInvariantsForEveryMaterial() {
+    uint32_t rng = 0x9E3779B9u;
+    const auto next = [&rng]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+    for (int i = int(Material::Sand); i < int(Material::Count); ++i) {
+        auto sim = freshSim();
+        sim.paintShape(20, 20, 220, 180, ShapeForm::Rect, ShapeStyle::Stroke, 2, Material::Stone);
+        const Material material = Material(i);
+        for (int blob = 0; blob < 6; ++blob) {
+            sim.paint(40 + int(next() % 150u), 40 + int(next() % 110u), 2 + int(next() % 6u), material);
+            for (int step = 0; step < 10; ++step) sim.stepOnce();
+        }
+        std::string why;
+        if (!sim.checkInvariants(&why)) {
+            ++g_failures;
+            std::printf("  FAIL invariant after painting %s: %s\n", materialName(material), why.c_str());
+        }
+    }
+}
+
 struct TestCase {
     const char* name;
     void (*fn)();
@@ -339,6 +448,8 @@ struct TestCase {
 int main() {
     const TestCase tests[] = {
         {"material metadata", testMaterialMetadata},
+        {"material table consistency", testMaterialTableConsistency},
+        {"react handlers cover every material", testReactHandlersCoverEveryMaterial},
         {"gravity and pause", testGravityAndPause},
         {"fixed timestep and speed", testFixedTimestepAndSpeed},
         {"spark fuses sand", testSparkFusesSand},
@@ -347,6 +458,7 @@ int main() {
         {"save/load round trip", testSaveLoadRoundTrip},
         {"save/load empty and corruption", testSaveLoadEmptyAndRejectsCorruption},
         {"invariants under random editing", testInvariantsUnderRandomEditing},
+        {"invariants for every material", testInvariantsForEveryMaterial},
         {"deterministic after restore", testDeterministicAfterRestore},
     };
     for (const TestCase& test : tests) {

@@ -41,10 +41,7 @@ ctest --test-dir build-test --output-on-failure
 ## 1. 下一阶段（P1）
 
 ### 1.1 存档与编辑体验补全
-- [ ] 网页版持久化：用 IDBFS 同步或浏览器下载/上传 `.psim`；当前网页版 `F5/F9` 仅写入 Emscripten 内存文件系统，刷新即丢失。
-- [ ] 自动存档（退出/定时）与"最近一次会话"恢复。
-- [ ] 内置场景预设面板：把 README 的盐水开关、火花塞爆燃室、铁锅晒盐做成一键载入。
-- [ ] 蓝图剪贴板：框选矩形复制/粘贴/旋转，用于搭建电路与机关模块。
+- [x] 网页版持久化：`/data` 挂载 IDBFS，`F5` 写入 `/data/quick.psim` 后 `FS.syncfs(false)` 落盘到 IndexedDB，启动时 `FS.syncfs(true)` 回填完成才进入 `main()`，刷新后 `F9` 可读回（2026-12-27 完成，见 1.5.4）。
 - [ ] 导出 PNG/GIF/WebM，便于分享作品。
 - [ ] 存档格式 v2：跨字节序/跨编译器稳定（逐字段位打包替代 raw `Cell`），并保留 v1 读取兼容。
 
@@ -65,6 +62,49 @@ ctest --test-dir build-test --output-on-failure
 - [ ] 区块双缓冲 + 桌面端多线程更新；Web 端评估 SIMD / pthreads（需 COOP/COEP 响应头）。
 - [ ] WebAssembly Release 构建体积与帧时间基线，记录在 `docs/benchmarks.md`。
 
+### 1.5 下一步执行计划（2026-12-27 规划）
+
+> 排序依据：先做「后续每一项都要踩上去」的地基（react 拆分 + 材料表），再做本机已具备验证条件的网页版持久化，最后才是新的模拟维度（温度场/压力/电路）。工作量为人日估算，不含评审。
+
+> 2026-12-27 执行范围：波次 1（1.5.1–1.5.3）与波次 2（1.5.4–1.5.5），均已勾选并附验收记录；波次 3（预设/蓝图/自动存档）已从本计划移除。
+
+#### 波次 1 —— 数据驱动收口（P0，已完成 2026-12-27）
+
+- [x] **1.5.1 材料表补行为字段**：在 `MaterialInfo` 增加 `ignite`（燃点/易燃度）、`conductivity`（导电率，0 表示绝缘）、`meltAt` / `freezeAt` / `boilAt`（相变阈值，0 表示无）、`specificHeat`、`dissolvesInto`；把 `react()` 与 `radiate()` 里硬编码的同类阈值收敛到表里。`kMaterials` 保持 `constexpr` + `static_assert` 尺寸检查。
+  - 完成：`MaterialInfo` / `Phase` / `BlastKind` / `AwakeKind` / `LifeKind` 与 `infoOf()` / `materialTable()` 公开在 `ParticleSim.h`；`dissolves` 布尔改为 `dissolvesInto`（`Material::Count` 表示不溶）；旧常量 `kOilIgnition` / `kWoodIgnition` / `kPlantIgnition` / `kBake` 已删除，`heatFuel`、`smolder`、`react*`、`radiate`、`publish` 全部改读表；电导判定统一走 `conducts()`（Metal 恒导通，液体需 `life >= kBrineThreshold`）。`freezeAt` 目前全为 0（现有热模型没有凝固路径），留给后续温度场。
+  - 改动：`src/ParticleSim.cpp`（表与读取点）。
+  - 验收：`particlesim_tests` 原有 10 组全绿；新增 `material table consistency` 用例：`std::size(kMaterials) == Material::Count`、名称非空且唯一、`conductivity > 0` 仅 Metal/盐水类、`boilAt > 0` 仅液体、`blast/awake/life` 与 `phase` 组合合法。
+- [x] **1.5.2 `react()` 拆成按材料的处理器**：新增 `using ReactFn = bool (*)(ParticleSimulator&, int, int);` 与按 `Material` 索引的 `constexpr ReactFn kReactHandlers[]`；公共前置（寿命衰减、蒸汽凝结、水冷却）留在一个小的 `reactPrelude()`，然后 `return handler ? handler(*this, x, y) : false;`。每个材料一个 `reactXxx()`，现有的 `usesLife` 等表驱动标志继续生效。
+  - 完成：处理器为 `ReactHandlers::sand/water/salt/…`（`friend struct ReactHandlers`，静态函数签名与 `ReactFn` 一致），表上有 `static_assert(std::size(kReactHandlers) == Material::Count)`；`react()` 现为 6 行；`ParticleSimulator::hasReactHandler()` 供测试查询。
+  - 改动：`src/ParticleSim.cpp`、`src/ParticleSim.h`（私有成员函数声明）。
+  - 验收：原有 10 组全绿；`react()` 函数体 < 120 行（当前约 400 行）；新增 `react handlers cover every material` 用例：除 `Empty` 外每个材料处理器非空，`Empty` 为空。
+- [x] **1.5.3 材料元数据一致性测试**：`tests/test_particlesim.cpp` 增加 `material table consistency` 与「随机画笔后每种新材料的 `checkInvariants`」冒烟。
+  - 完成：新增 `material table consistency`、`react handlers cover every material`、`invariants for every material` 三组用例；总计 13 组 / 296 checks 全绿（`ctest --test-dir build-test` 与 `build-desktop` 均通过）。
+
+#### 波次 2 —— 网页版可用性（P0，已完成 2026-12-27；Emscripten 4.0.8）
+
+- [x] **1.5.4 网页版存档持久化（IDBFS）**：CMake 的 `EMSCRIPTEN` 分支链接加 `-lidbfs.js` 与 `-sFORCE_FILESYSTEM=1`；`web/shell.html` 在 `Module.preRun` 中 `FS.mkdir('/data')` → `FS.mount(IDBFS, {}, '/data')` → `FS.syncfs(true, cb)` 回填已有存档；`main.cpp` 在 `__EMSCRIPTEN__` 下把 `m_SavePath` 设为 `/data/quick.psim`，`quickSave()` 成功后调用一次 `FS.syncfs(false, cb)`。降级方案（若 IDBFS 异步时序在 4.0.8 上有问题）：改为 Blob 下载 `.psim` + 隐藏 `<input type=file>` 上传，两条路都只动 `shell.html` 与 `main.cpp`。
+  - 完成：4.0.8 的 `preRun` 不会等待返回的 Promise，改用 `addRunDependency('idbfs-sync')` + `FS.syncfs(true, cb)` 内 `removeRunDependency`，数据回填完成才进 `main()`；`EM_JS webSyncPersistentFilesystem()` 在 `F5` 保存成功后 `FS.syncfs(false)` 落盘。`shell.html` 另加 data-URI favicon 消除 404。
+  - 验收记录（本机 macOS，`python3 -m http.server 8765 -d build-web`，Chrome 159 无头 + CDP 真实鼠标/键盘事件）：拖拽画笔 → `F5` 后标题 `… | saved`，`FS.readFile('/data/quick.psim')` 得 180,963 字节 / FNV `830350124`，`indexedDB.databases()` 返回 `[{name:"/data"}]`；刷新后新文档里 `FS.readFile` 同字节同哈希，标题不含 `loaded`；点击画布取得焦点后 `F9` 标题出现 `… | loaded`。桌面/无头构建与 CTest 同步复验通过。
+  - 验收：`emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build-web`；`python3 -m http.server -d build-web` 打开页面 → 画几笔 → 按 `F5` → 刷新 → 按 `F9`，标题显示 `loaded` 且画面与刷新前一致；`window.indexedDB.databases()` 可见 `ParticleSim` 所用库。
+- [x] **1.5.5 CI 增加 Web 构建 job**：`.github/workflows/ci.yml` 新增 `web-build`：`emscripten/emsdk:4.0.8` 容器 + Ninja 构建，上传 `build-web/ParticleSim.{html,js,wasm}` 为 artifact。Pages 部署留到 P2 统一做。
+  - 完成：job 已写入工作流（含产物非空校验后 `actions/upload-artifact@v4`）。本机用同一组命令 `emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release -DPARTICLESIM_BUILD_TESTS=OFF && cmake --build build-web --parallel` 构建成功；GitHub 托管 runner 上的首次执行待推送后确认。
+
+#### 波次 4 —— 性能与发布（P1/P2，约 4 人日）
+
+- [ ] **1.5.10 `publish()` 局部脏矩形**：利用 `Chunk::dirty` 累积脏区块的世界包围盒，经 `canvasGrid` 映射成像素矩形后只重算该区域；视角变化/HUD 变化退化为整帧。验收：新增 `partial publish equals full publish` 测试（同一状态两种路径像素缓冲逐字节相等）；`F3` 的 `PUB` 在单点画笔下较整帧基线下降（目标 ≥ 80%，以基准为准）。
+- [ ] **1.5.11 基准文档**：`docs/benchmarks.md` + `scripts/bench.sh`：Release 无头构建固定场景 3000 步，输出 `lastStepMs` / `lastPublishMs` 的 P50/P95 与 Web 端 `wasm` 体积。
+- [ ] **1.5.12 P2 收尾**：根目录 `LICENSE`、README 英文版、三端桌面构建矩阵（在 1.5.6 的 web job 同一工作流里加）。
+
+#### 不建议现在做
+
+- 统一温度场、压力/受限气体、电路元件层：都要求在 `react()` 与 `step()` 中大量新增按材料分支，必须先完成 1.5.1–1.5.2，否则拆分成本翻倍。
+- 增量快照撤销、区块多线程：等 `publish()` 局部重绘（1.5.10）做完并有基准数据后再评估。
+
+#### 下一步建议起点
+
+先做 **1.5.1 + 1.5.2**（同一个提交：材料表字段 + `react()` 处理器注册表 + 新测试），跑通后再起 1.5.4（Web 持久化）。
+
 ## 2. 后续阶段（P2）
 
 - [ ] 创作工具：直线/椭圆/多边形、油漆桶填充、镜像对称、吸管。
@@ -79,6 +119,7 @@ ctest --test-dir build-test --output-on-failure
 ## 3. 本轮未做 / 已知限制
 
 - 网页版未在本机验证（当前环境未安装 Emscripten SDK）；本轮所有 CMake 改动在 Windows MinGW 桌面配置下验证，测试与核心库与平台无关。
-- 网页版 `F5/F9` 文件落在 MEMFS，刷新丢失；撤销/重做仅在当前会话内有效。
+  - 2026-12-27 复核：该限制已过时 —— 本机 macOS 已有 `emsdk`（`emcc 4.0.8`，位于 `~/dev/emsdk`），且 `output/web-release/` 下存在 `ParticleSim.{html,js,wasm}` 构建产物，1.5.4–1.5.6 可直接在本机验证与构建。
+- 网页版 `F5/F9` 现在写入 IDBFS（`/data/quick.psim`，IndexedDB），刷新后仍在；无痕/禁用 IndexedDB 时退回内存文件系统（控制台警告，刷新丢失）。撤销/重做仅在当前会话内有效。
 - 撤销快照按整张世界序列化：极端巨大的世界会占用较多内存（上限 32 份），后续可改为按受影响区块做增量快照。
 - 未引入第三方测试框架，测试程序零外部依赖，直接以退出码 0/1 接入 CTest。

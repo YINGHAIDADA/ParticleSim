@@ -33,6 +33,33 @@ enum class Material : uint8_t {
 
 const char* materialName(Material material);
 
+enum class Phase : uint8_t { Empty, Static, Powder, Liquid, Gas };
+enum class BlastKind : uint8_t { None, Liquid, Loose };
+enum class AwakeKind : uint8_t { Never, WithLife, Always };
+enum class LifeKind : uint8_t { None, Fire, Smoke, Steam, Ember, Spark, Gas };
+
+// One row per Material. Behaviour thresholds live here so that react(), radiate(),
+// heatFuel() and friends read from the table instead of hard-coded material lists.
+struct MaterialInfo {
+    Phase phase;
+    uint8_t density;
+    uint8_t r, g, b, a;
+    uint8_t jitter;
+    Material dissolvesInto;  // Material::Count = insoluble in Acid
+    BlastKind blast;
+    AwakeKind awake;
+    LifeKind life;
+    uint8_t ignite;        // ignition energy (Oil/Wood/Plant) or detonation charge (Gunpowder); 0 = not flammable
+    uint8_t conductivity;  // 0 = insulator; a conductive liquid only conducts once brined
+    uint8_t meltAt;        // thermal transition thresholds; 0 = none
+    uint8_t freezeAt;      //   0 = none (no material freezes under the current heat model yet)
+    uint8_t boilAt;        //   0 = none
+    uint8_t specificHeat;  // divisor for neighbour heat exchange (higher warms/cools slower)
+};
+
+const MaterialInfo& infoOf(Material material);
+std::span<const MaterialInfo> materialTable();
+
 enum class ShapeForm : uint8_t { Rect, Circle };
 enum class ShapeStyle : uint8_t { Solid, Stroke };
 
@@ -82,6 +109,8 @@ public:
     double lastPublishMs() const { return m_lastPublishMs; }
     // Debug helper: verifies chunk bookkeeping (occupancy, anchors, material ids, pixel buffer size).
     bool checkInvariants(std::string* error = nullptr) const;
+    // True when the material has a per-material reaction handler (Empty has none).
+    static bool hasReactHandler(Material material);
 
     // Versioned binary snapshots. Only non-empty chunks are stored, RLE-compressed.
     std::vector<uint8_t> saveState() const;
@@ -90,6 +119,8 @@ public:
     bool loadFromFile(const std::string& path);
 
 private:
+    friend struct ReactHandlers;
+
     struct Cell {
         Material id = Material::Empty;
         uint8_t shade = 0;
@@ -124,6 +155,8 @@ private:
     void setCell(int x, int y, Material material);
     void updateCell(int x, int y);
     bool react(int x, int y);
+    bool reactPrelude(int x, int y);
+    static bool conducts(const Cell& cell);
     bool trySwap(int x, int y, int nx, int ny);
     bool drop(int x, int y, int maxDistance);
     bool slide(int x, int y, int dx, int maxDistance);

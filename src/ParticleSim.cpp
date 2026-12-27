@@ -19,62 +19,40 @@ constexpr uint8_t kBrineThreshold = 4;
 constexpr int kWoodSoakCapacity = 8;
 constexpr int kLiquidSoak = 4;
 constexpr int kDryHeatPerUnit = 16;
-constexpr int kOilIgnition = 42;
-constexpr int kWoodIgnition = 36;
-constexpr int kPlantIgnition = 54;
 constexpr int kOilIgnitionBonus = 3;
 // Remaining burn ticks are spent every other simulation step.
 constexpr int kWoodBurnBase = 120;
 constexpr int kBurnTicksPerSoak = 10;
-
-enum class Phase : uint8_t { Empty, Static, Powder, Liquid, Gas };
-enum class BlastKind : uint8_t { None, Liquid, Loose };
-enum class AwakeKind : uint8_t { Never, WithLife, Always };
-enum class LifeKind : uint8_t { None, Fire, Smoke, Steam, Ember, Spark, Gas };
-
-struct MaterialInfo {
-    Phase phase;
-    uint8_t density;
-    uint8_t r, g, b, a;
-    uint8_t jitter;
-    bool dissolves;
-    BlastKind blast;
-    AwakeKind awake;
-    LifeKind life;
-};
+// Metal warms from an adjacent heat source at (delta / kMetalSourceHeatDivisor) per tick.
+constexpr int kMetalSourceHeatDivisor = 3;
+// Water colder than this cracks hot glass on contact.
+constexpr int kGlassShockHeat = 40;
 
 constexpr MaterialInfo kMaterials[] = {
-    // phase, density, rgb + alpha, jitter, dissolves, blast, awake, life
-    {Phase::Empty, 0, 0, 0, 0, 0, 0, false, BlastKind::None, AwakeKind::Never, LifeKind::None},
-    {Phase::Powder, 4, 150, 100, 50, 255, 18, true, BlastKind::Loose, AwakeKind::WithLife, LifeKind::None},
-    {Phase::Liquid, 3, 20, 100, 170, 200, 8, false, BlastKind::Liquid, AwakeKind::Never, LifeKind::None},
-    {Phase::Powder, 4, 200, 180, 190, 255, 8, true, BlastKind::Loose, AwakeKind::WithLife, LifeKind::None},
-    {Phase::Static, 9, 60, 40, 20, 255, 8, true, BlastKind::None, AwakeKind::Always, LifeKind::None},
-    {Phase::Gas, 1, 150, 20, 0, 255, 0, false, BlastKind::None, AwakeKind::Always, LifeKind::Fire},
-    {Phase::Gas, 1, 50, 50, 50, 180, 6, false, BlastKind::None, AwakeKind::Always, LifeKind::Smoke},
-    {Phase::Powder, 4, 200, 120, 20, 255, 10, true, BlastKind::Loose, AwakeKind::Always, LifeKind::Ember},
-    {Phase::Gas, 1, 220, 220, 250, 160, 4, false, BlastKind::None, AwakeKind::Always, LifeKind::Steam},
-    {Phase::Powder, 4, 60, 60, 60, 255, 6, true, BlastKind::Loose, AwakeKind::WithLife, LifeKind::None},
-    {Phase::Liquid, 2, 80, 70, 60, 230, 6, true, BlastKind::Liquid, AwakeKind::WithLife, LifeKind::None},
-    {Phase::Liquid, 6, 200, 50, 0, 255, 10, false, BlastKind::Loose, AwakeKind::Always, LifeKind::None},
-    {Phase::Static, 9, 120, 110, 120, 255, 8, false, BlastKind::None, AwakeKind::WithLife, LifeKind::None},
-    {Phase::Liquid, 3, 90, 200, 60, 200, 8, false, BlastKind::Liquid, AwakeKind::Always, LifeKind::None},
-    {Phase::Static, 9, 46, 150, 42, 255, 20, true, BlastKind::None, AwakeKind::Always, LifeKind::None},
-    {Phase::Static, 9, 214, 232, 242, 120, 8, false, BlastKind::None, AwakeKind::Never, LifeKind::None},
-    {Phase::Static, 9, 142, 154, 170, 255, 10, false, BlastKind::None, AwakeKind::Never, LifeKind::None},
-    {Phase::Gas, 1, 90, 238, 255, 255, 0, false, BlastKind::None, AwakeKind::Always, LifeKind::Spark},
-    {Phase::Gas, 1, 145, 232, 210, 75, 8, false, BlastKind::None, AwakeKind::Always, LifeKind::Gas},
+    // phase, density, rgb + alpha, jitter, dissolvesInto, blast, awake, life,
+    // ignite, conductivity, meltAt, freezeAt, boilAt, specificHeat
+    {Phase::Empty, 0, 0, 0, 0, 0, 0, Material::Count, BlastKind::None, AwakeKind::Never, LifeKind::None, 0, 0, 0, 0, 0, 1},
+    {Phase::Powder, 4, 150, 100, 50, 255, 18, Material::Steam, BlastKind::Loose, AwakeKind::WithLife, LifeKind::None, 0, 0, 120, 0, 0, 1},
+    {Phase::Liquid, 3, 20, 100, 170, 200, 8, Material::Count, BlastKind::Liquid, AwakeKind::Never, LifeKind::None, 0, 1, 0, 0, 120, 10},
+    {Phase::Powder, 4, 200, 180, 190, 255, 8, Material::Steam, BlastKind::Loose, AwakeKind::WithLife, LifeKind::None, 0, 0, 0, 0, 0, 1},
+    {Phase::Static, 9, 60, 40, 20, 255, 8, Material::Steam, BlastKind::None, AwakeKind::Always, LifeKind::None, 36, 0, 0, 0, 0, 1},
+    {Phase::Gas, 1, 150, 20, 0, 255, 0, Material::Count, BlastKind::None, AwakeKind::Always, LifeKind::Fire, 0, 0, 0, 0, 0, 1},
+    {Phase::Gas, 1, 50, 50, 50, 180, 6, Material::Count, BlastKind::None, AwakeKind::Always, LifeKind::Smoke, 0, 0, 0, 0, 0, 1},
+    {Phase::Powder, 4, 200, 120, 20, 255, 10, Material::Count, BlastKind::Loose, AwakeKind::Always, LifeKind::Ember, 0, 0, 0, 0, 0, 1},
+    {Phase::Gas, 1, 220, 220, 250, 160, 4, Material::Count, BlastKind::None, AwakeKind::Always, LifeKind::Steam, 0, 0, 0, 0, 0, 1},
+    {Phase::Powder, 4, 60, 60, 60, 255, 6, Material::Count, BlastKind::Loose, AwakeKind::WithLife, LifeKind::None, 80, 0, 0, 0, 0, 1},
+    {Phase::Liquid, 2, 80, 70, 60, 230, 6, Material::Steam, BlastKind::Liquid, AwakeKind::WithLife, LifeKind::None, 42, 0, 0, 0, 0, 1},
+    {Phase::Liquid, 6, 200, 50, 0, 255, 10, Material::Count, BlastKind::Loose, AwakeKind::Always, LifeKind::None, 0, 0, 0, 0, 0, 1},
+    {Phase::Static, 9, 120, 110, 120, 255, 8, Material::Count, BlastKind::None, AwakeKind::WithLife, LifeKind::None, 0, 0, 0, 0, 0, 1},
+    {Phase::Liquid, 3, 90, 200, 60, 200, 8, Material::Count, BlastKind::Liquid, AwakeKind::Always, LifeKind::None, 0, 0, 0, 0, 0, 1},
+    {Phase::Static, 9, 46, 150, 42, 255, 20, Material::Steam, BlastKind::None, AwakeKind::Always, LifeKind::None, 54, 0, 0, 0, 0, 1},
+    {Phase::Static, 9, 214, 232, 242, 120, 8, Material::Count, BlastKind::None, AwakeKind::Never, LifeKind::None, 0, 0, 0, 0, 0, 1},
+    {Phase::Static, 9, 142, 154, 170, 255, 10, Material::Count, BlastKind::None, AwakeKind::Never, LifeKind::None, 0, 255, 0, 0, 0, 2},
+    {Phase::Gas, 1, 90, 238, 255, 255, 0, Material::Count, BlastKind::None, AwakeKind::Always, LifeKind::Spark, 0, 0, 0, 0, 0, 1},
+    {Phase::Gas, 1, 145, 232, 210, 75, 8, Material::Count, BlastKind::None, AwakeKind::Always, LifeKind::Gas, 0, 0, 0, 0, 0, 1},
 };
 
 static_assert(std::size(kMaterials) == static_cast<size_t>(Material::Count));
-
-const MaterialInfo& infoOf(Material material) {
-    const auto id = static_cast<size_t>(material);
-    if (id >= static_cast<size_t>(Material::Count)) {
-        throw std::logic_error("material id out of range");
-    }
-    return kMaterials[id];
-}
 
 int vary(uint8_t base, uint8_t shade, uint8_t amount) {
     if (amount == 0) return base;
@@ -90,7 +68,7 @@ bool flungByBlast(Material material, bool liquidsOnly) {
 }
 
 bool dissolves(Material material) {
-    return infoOf(material).dissolves;
+    return infoOf(material).dissolvesInto != Material::Count;
 }
 
 uint8_t lifeFor(Material material, uint32_t noise) {
@@ -119,6 +97,18 @@ bool usesLife(Material material) {
 }
 
 }  // namespace
+
+const MaterialInfo& infoOf(Material material) {
+    const auto id = static_cast<size_t>(material);
+    if (id >= static_cast<size_t>(Material::Count)) {
+        throw std::logic_error("material id out of range");
+    }
+    return kMaterials[id];
+}
+
+std::span<const MaterialInfo> materialTable() {
+    return kMaterials;
+}
 
 const char* materialName(Material material) {
     switch (material) {
@@ -637,21 +627,22 @@ void ParticleSimulator::publish() {
             g = std::clamp(206 + flicker / 3, 0, 255);
             b = 62;
             if (cell.life > 0) {
-                const int charred = std::min(int(cell.life) * 180 / kPlantIgnition, 180);
+                const int charred = std::min(int(cell.life) * 180 / int(infoOf(Material::Plant).ignite), 180);
                 r = std::min(255, r + charred);
                 g = std::max(0, g - charred / 3);
                 b = std::max(0, b - charred / 2);
             }
         } else if (cell.id == Material::Sand && cell.life > 0) {
-            const int bake = std::min(int(cell.life), 120);
-            r = r + (230 - r) * bake / 120;
-            g = g + (242 - g) * bake / 120;
-            b = b + (248 - b) * bake / 120;
+            const int melt = std::max(1, int(infoOf(Material::Sand).meltAt));
+            const int bake = std::min(int(cell.life), melt);
+            r = r + (230 - r) * bake / melt;
+            g = g + (242 - g) * bake / melt;
+            b = b + (248 - b) * bake / melt;
         } else if (cell.id == Material::Glass) {
             alpha = 100 + int(cell.shade % 36);
         } else if (cell.id == Material::Wood || (cell.id == Material::Plant && cell.life > 0)) {
-            const int scale = cell.id == Material::Plant ? kPlantIgnition :
-                kWoodIgnition - kOilIgnitionBonus * int(cell.oilSoak);
+            const int scale = cell.id == Material::Plant ? int(infoOf(Material::Plant).ignite) :
+                int(infoOf(Material::Wood).ignite) - kOilIgnitionBonus * int(cell.oilSoak);
             const int charred = std::min(int(cell.life) * 180 / scale, 180);
             r = std::min(255, r + charred);
             g = std::max(0, g - charred / 3);
@@ -660,7 +651,7 @@ void ParticleSimulator::publish() {
             g = g * (16 - int(cell.waterSoak)) / 16 + 3 * int(cell.oilSoak);
             b += 4 * int(cell.waterSoak);
         } else if (cell.id == Material::Oil && cell.life > 0) {
-            const int heat = int(cell.life) * 105 / kOilIgnition;
+            const int heat = int(cell.life) * 105 / int(infoOf(Material::Oil).ignite);
             r = r + (255 - r) * heat / 255;
             g = g + (150 - g) * heat / 255;
             b = b + (16 - b) * heat / 255;
@@ -881,18 +872,13 @@ void ParticleSimulator::updateCell(int x, int y) {
     throw std::logic_error("unhandled phase " + std::to_string(int(unhandled)));
 }
 
-bool ParticleSimulator::react(int x, int y) {
+bool ParticleSimulator::reactPrelude(int x, int y) {
     Cell& self = at(x, y);
     if (self.id == Material::Water && self.heat > 0 && (m_frame & 7u) == 0) {
         --self.heat;
     }
-    if (self.id == Material::Sand && self.life > 0 && (m_frame & 3u) == 0) {
-        --self.life;
-    }
-    if (self.id == Material::Acid && self.life > 0 && (rnd() & 3u) == 0) {
-        --self.life;
-    }
 
+    // Two nearly expired steam cells next to each other condense into a drop of water.
     if (self.id == Material::Steam && self.life <= 24) {
         int mateX[2] = {};
         int mateY[2] = {};
@@ -918,6 +904,7 @@ bool ParticleSimulator::react(int x, int y) {
         }
     }
 
+    // Generic lifespan decay for every material whose row has a LifeKind.
     if (usesLife(self.id)) {
         if (self.life == 0) {
             if (self.oilFlame) {
@@ -938,218 +925,287 @@ bool ParticleSimulator::react(int x, int y) {
             return true;
         }
     }
+    return false;
+}
 
-    if (self.id == Material::Stone && self.life > 0) {
-        if ((m_frame & 1u) == 0 && self.life > 0) --self.life;
-        radiate(x, y, std::max(1, int(self.life) / 40), 5);
+bool ParticleSimulator::conducts(const Cell& cell) {
+    const MaterialInfo& info = infoOf(cell.id);
+    if (info.conductivity == 0) return false;
+    if (info.phase == Phase::Liquid) return cell.life >= kBrineThreshold;
+    return true;
+}
+
+// Per-material reaction handlers, dispatched from react() after the shared prelude
+// (lifespan decay, steam condensation, warm-water cooling). Friend of ParticleSimulator
+// so each handler works on Cell and the private helpers directly.
+struct ReactHandlers {
+    using Cell = ParticleSimulator::Cell;
+
+    static bool smoke(ParticleSimulator&, int, int) { return false; }
+    static bool steam(ParticleSimulator&, int, int) { return false; }  // condensation lives in reactPrelude
+    static bool gunpowder(ParticleSimulator&, int, int) { return false; }  // detonated by heat sources
+
+    static bool sand(ParticleSimulator& sim, int x, int y) {
+        Cell& self = sim.at(x, y);
+        if (self.life > 0 && (sim.m_frame & 3u) == 0) --self.life;
+        return false;
     }
 
-    if (self.id == Material::Water) {
+    static bool water(ParticleSimulator& sim, int x, int y) {
+        Cell& self = sim.at(x, y);
+        const MaterialInfo& waterInfo = infoOf(Material::Water);
         for (int i = 0; i < 4; ++i) {
             int nx = 0;
             int ny = 0;
-            if (!neighborAt(x, y, i, nx, ny)) continue;
-            const Cell& neighborPeek = peek(nx, ny);
+            if (!sim.neighborAt(x, y, i, nx, ny)) continue;
+            const Cell& neighborPeek = sim.peek(nx, ny);
             const Material neighbor = neighborPeek.id;
             if (neighbor == Material::Water) {
                 const int diff = int(self.life) - int(neighborPeek.life);
                 if (diff >= 2) {
-                    Cell& waterOther = at(nx, ny);
+                    Cell& waterOther = sim.at(nx, ny);
                     const int step = diff / 2;
                     self.life = uint8_t(int(self.life) - step);
                     waterOther.life = uint8_t(std::min(120, int(waterOther.life) + step));
-                    touch(x, y);
-                    touch(nx, ny);
+                    sim.touch(x, y);
+                    sim.touch(nx, ny);
                 }
                 continue;
             }
             if (neighbor == Material::Metal && neighborPeek.heat > 0) {
-                Cell& metal = at(nx, ny);
+                Cell& metal = sim.at(nx, ny);
                 if (metal.heat >= 170) {
                     const bool salty = self.life >= 25;
                     metal.heat = uint8_t(std::max(0, int(metal.heat) - 35));
-                    touch(nx, ny);
-                    if (salty && (rnd() % 3u) == 0) {
-                        become(self, x, y, Material::Salt, 0);
-                        spawn(x, y - 1, Material::Steam, uint8_t(75 + (rnd() % 35u)));
+                    sim.touch(nx, ny);
+                    if (salty && (sim.rnd() % 3u) == 0) {
+                        sim.become(self, x, y, Material::Salt, 0);
+                        sim.spawn(x, y - 1, Material::Steam, uint8_t(75 + (sim.rnd() % 35u)));
                     } else {
-                        become(self, x, y, Material::Steam, uint8_t(80 + (rnd() % 35u)));
-                        spawn(x, y - 1, Material::Steam, uint8_t(45 + (rnd() % 25u)));
+                        sim.become(self, x, y, Material::Steam, uint8_t(80 + (sim.rnd() % 35u)));
+                        sim.spawn(x, y - 1, Material::Steam, uint8_t(45 + (sim.rnd() % 25u)));
                     }
                     return true;
                 }
                 if (int(metal.heat) > int(self.heat) + 6) {
-                    const int gain = std::max(1, (int(metal.heat) - int(self.heat)) / 10);
-                    self.heat = uint8_t(std::min(120, int(self.heat) + gain));
-                    if ((m_frame & 3u) == 0 && metal.heat > 0) --metal.heat;
-                    touch(x, y);
+                    const int gain = std::max(1, (int(metal.heat) - int(self.heat)) /
+                        std::max(1, int(waterInfo.specificHeat)));
+                    self.heat = uint8_t(std::min(int(waterInfo.boilAt), int(self.heat) + gain));
+                    if ((sim.m_frame & 3u) == 0 && metal.heat > 0) --metal.heat;
+                    sim.touch(x, y);
                 }
                 continue;
             }
             if (neighbor != Material::Lava && neighbor != Material::Fire) continue;
-            Cell& other = at(nx, ny);
+            Cell& other = sim.at(nx, ny);
             if (other.id == Material::Lava) {
-                become(self, x, y, Material::Steam, uint8_t(100 + (rnd() % 40u)));
-                spawn(x, y - 1, Material::Steam, uint8_t(80 + (rnd() % 30u)));
-                spawn(x - 1, y - 1, Material::Steam, uint8_t(60 + (rnd() % 30u)));
-                spawn(x + 1, y - 1, Material::Steam, uint8_t(60 + (rnd() % 30u)));
-                spawn(x, y - 2, Material::Steam, uint8_t(40 + (rnd() % 20u)));
-                become(other, nx, ny, Material::Stone, 220);
-                spawn(nx - 1, ny, Material::Ember, uint8_t(20 + (rnd() % 16u)));
-                spawn(nx + 1, ny, Material::Ember, uint8_t(20 + (rnd() % 16u)));
-                shove(x, y, 3, 4, 1, true);
+                sim.become(self, x, y, Material::Steam, uint8_t(100 + (sim.rnd() % 40u)));
+                sim.spawn(x, y - 1, Material::Steam, uint8_t(80 + (sim.rnd() % 30u)));
+                sim.spawn(x - 1, y - 1, Material::Steam, uint8_t(60 + (sim.rnd() % 30u)));
+                sim.spawn(x + 1, y - 1, Material::Steam, uint8_t(60 + (sim.rnd() % 30u)));
+                sim.spawn(x, y - 2, Material::Steam, uint8_t(40 + (sim.rnd() % 20u)));
+                sim.become(other, nx, ny, Material::Stone, 220);
+                sim.spawn(nx - 1, ny, Material::Ember, uint8_t(20 + (sim.rnd() % 16u)));
+                sim.spawn(nx + 1, ny, Material::Ember, uint8_t(20 + (sim.rnd() % 16u)));
+                sim.shove(x, y, 3, 4, 1, true);
                 return true;
             }
             if (other.id == Material::Fire) {
-                become(self, x, y, Material::Steam, uint8_t(80 + (rnd() % 40u)));
-                spawn(x, y - 1, Material::Steam, uint8_t(50 + (rnd() % 30u)));
-                spawn(x + ((rnd() & 1u) ? 1 : -1), y - 1, Material::Steam, uint8_t(40 + (rnd() % 20u)));
-                become(other, nx, ny, Material::Ember, uint8_t(28 + (rnd() % 16u)));
-                spawn(nx, ny - 1, Material::Ember, uint8_t(18 + (rnd() % 12u)));
+                sim.become(self, x, y, Material::Steam, uint8_t(80 + (sim.rnd() % 40u)));
+                sim.spawn(x, y - 1, Material::Steam, uint8_t(50 + (sim.rnd() % 30u)));
+                sim.spawn(x + ((sim.rnd() & 1u) ? 1 : -1), y - 1, Material::Steam, uint8_t(40 + (sim.rnd() % 20u)));
+                sim.become(other, nx, ny, Material::Ember, uint8_t(28 + (sim.rnd() % 16u)));
+                sim.spawn(nx, ny - 1, Material::Ember, uint8_t(18 + (sim.rnd() % 12u)));
                 return true;
             }
         }
-        const int closest = nearestHeat(x, y);
-        if (closest <= 6 && (m_frame % uint32_t(std::max(1, closest - 1))) == 0 && self.heat < 120) {
+        const int closest = sim.nearestHeat(x, y);
+        if (closest <= 6 && (sim.m_frame % uint32_t(std::max(1, closest - 1))) == 0 &&
+            self.heat < waterInfo.boilAt) {
             ++self.heat;
-            touch(x, y);
+            sim.touch(x, y);
         }
-        if (self.heat >= 120) {
-            if (self.life >= 25 && (rnd() % 3u) == 0) {
-                become(self, x, y, Material::Salt, 0);
-                spawn(x, y - 1, Material::Steam, uint8_t(70 + (rnd() % 40u)));
+        if (self.heat >= waterInfo.boilAt) {
+            if (self.life >= 25 && (sim.rnd() % 3u) == 0) {
+                sim.become(self, x, y, Material::Salt, 0);
+                sim.spawn(x, y - 1, Material::Steam, uint8_t(70 + (sim.rnd() % 40u)));
             } else {
-                become(self, x, y, Material::Steam, uint8_t(70 + (rnd() % 40u)));
-                spawn(x, y - 1, Material::Steam, uint8_t(36 + (rnd() % 24u)));
+                sim.become(self, x, y, Material::Steam, uint8_t(70 + (sim.rnd() % 40u)));
+                sim.spawn(x, y - 1, Material::Steam, uint8_t(36 + (sim.rnd() % 24u)));
             }
             return true;
         }
+        return false;
     }
 
-    if (self.id == Material::Salt) {
+    static bool salt(ParticleSimulator& sim, int x, int y) {
+        Cell& self = sim.at(x, y);
         for (int i = 0; i < 4; ++i) {
             int nx = 0;
             int ny = 0;
-            if (!neighborAt(x, y, i, nx, ny)) continue;
-            const Cell& waterPeek = peek(nx, ny);
-            if (waterPeek.id != Material::Water || (rnd() % 10u) != 0) continue;
-            Cell& water = at(nx, ny);
+            if (!sim.neighborAt(x, y, i, nx, ny)) continue;
+            const Cell& waterPeek = sim.peek(nx, ny);
+            if (waterPeek.id != Material::Water || (sim.rnd() % 10u) != 0) continue;
+            Cell& water = sim.at(nx, ny);
             self.life = uint8_t(std::min(255, int(self.life) + 1));
             water.life = uint8_t(std::min(120, int(water.life) + 56));
-            touch(nx, ny);
+            sim.touch(nx, ny);
             if (self.life >= 5) {
-                spawn(x, y - 1, Material::Steam, uint8_t(16 + (rnd() % 10u)));
-                become(self, x, y, Material::Empty, 0);
+                sim.spawn(x, y - 1, Material::Steam, uint8_t(16 + (sim.rnd() % 10u)));
+                sim.become(self, x, y, Material::Empty, 0);
                 return true;
             }
         }
+        return false;
     }
 
-    if (self.id == Material::Acid) {
+    static bool acid(ParticleSimulator& sim, int x, int y) {
+        Cell& self = sim.at(x, y);
+        if (self.life > 0 && (sim.rnd() & 3u) == 0) --self.life;
         int nx = 0;
         int ny = 0;
-        if (neighborAt(x, y, int(rnd() % 4u), nx, ny)) {
-            const Cell& probed = peek(nx, ny);
-            if (probed.id == Material::Metal && (rnd() % 12u) == 0) {
-                Cell& metal = at(nx, ny);
+        if (sim.neighborAt(x, y, int(sim.rnd() % 4u), nx, ny)) {
+            const Cell& probed = sim.peek(nx, ny);
+            if (probed.id == Material::Metal && (sim.rnd() % 12u) == 0) {
+                Cell& metal = sim.at(nx, ny);
                 self.shade = infoOf(Material::Metal).r;
                 self.life = 40;
-                become(metal, nx, ny, Material::Gas, uint8_t(210 + (rnd() % 45u)));
-                spawn(nx, ny - 1, Material::Gas, uint8_t(190 + (rnd() % 50u)));
-                if ((rnd() % 3u) == 0) {
-                    become(self, x, y, Material::Empty, 0);
+                sim.become(metal, nx, ny, Material::Gas, uint8_t(210 + (sim.rnd() % 45u)));
+                sim.spawn(nx, ny - 1, Material::Gas, uint8_t(190 + (sim.rnd() % 50u)));
+                if ((sim.rnd() % 3u) == 0) {
+                    sim.become(self, x, y, Material::Empty, 0);
                     return true;
                 }
-            } else if (dissolves(probed.id) && (rnd() % 3u) == 0) {
-                Cell& other = at(nx, ny);
+            } else if (dissolves(probed.id) && (sim.rnd() % 3u) == 0) {
+                Cell& other = sim.at(nx, ny);
+                const Material product = infoOf(other.id).dissolvesInto;
                 self.shade = infoOf(other.id).r;
                 self.life = 40;
-                become(other, nx, ny, Material::Steam, uint8_t(14 + (rnd() % 12u)));
-                spawn(nx, ny - 1, Material::Steam, uint8_t(10 + (rnd() % 8u)));
-                if ((rnd() % 6u) == 0) {
-                    become(self, x, y, Material::Empty, 0);
+                sim.become(other, nx, ny, product, uint8_t(14 + (sim.rnd() % 12u)));
+                sim.spawn(nx, ny - 1, Material::Steam, uint8_t(10 + (sim.rnd() % 8u)));
+                if ((sim.rnd() % 6u) == 0) {
+                    sim.become(self, x, y, Material::Empty, 0);
                     return true;
                 }
             }
         }
+        return false;
     }
 
-    if (self.id == Material::Oil || self.id == Material::Wood) {
-        if (self.id == Material::Wood) wickWood(self, x, y);
-        if (self.burn > 0) return burnFuel(self, x, y);
-        if (smolder(x, y)) return true;
+    static bool oil(ParticleSimulator& sim, int x, int y) {
+        Cell& self = sim.at(x, y);
+        if (self.burn > 0) return sim.burnFuel(self, x, y);
+        if (sim.smolder(x, y)) return true;
+        return false;
     }
 
-    // Let dry wood absorb the first drop before using nearby free water to sprout.
-    if (self.id == Material::Wood && self.life == 0 && self.waterSoak > 0 && self.oilSoak == 0 && y > 0) {
-        const Cell& abovePeek = peek(x, y - 1);
-        if (abovePeek.id == Material::Water && abovePeek.life < kBrineThreshold && abovePeek.heat < 60 && (rnd() % 10u) == 0) {
-            Cell& above = at(x, y - 1);
-            become(above, x, y - 1, Material::Plant, 0);
-            above.shade = uint8_t(52 + (rnd() % 36u));
-        } else if (abovePeek.id == Material::Empty && (rnd() % 28u) == 0 && drinkFromRoot(x, y)) {
-            Cell& above = at(x, y - 1);
-            become(above, x, y - 1, Material::Plant, 0);
-            const int heading = int(rnd() % 3u) - 1;
-            const uint32_t jitter = rnd() % 36u;
-            if (heading < 0) above.shade = uint8_t(jitter);
-            else if (heading > 0) above.shade = uint8_t(114 + jitter);
-            else above.shade = uint8_t(52 + jitter);
+    static bool wood(ParticleSimulator& sim, int x, int y) {
+        Cell& self = sim.at(x, y);
+        sim.wickWood(self, x, y);
+        if (self.burn > 0) return sim.burnFuel(self, x, y);
+        if (sim.smolder(x, y)) return true;
+        // Let dry wood absorb the first drop before using nearby free water to sprout.
+        if (self.life == 0 && self.waterSoak > 0 && self.oilSoak == 0 && y > 0) {
+            const Cell& abovePeek = sim.peek(x, y - 1);
+            if (abovePeek.id == Material::Water && abovePeek.life < kBrineThreshold &&
+                abovePeek.heat < 60 && (sim.rnd() % 10u) == 0) {
+                Cell& above = sim.at(x, y - 1);
+                sim.become(above, x, y - 1, Material::Plant, 0);
+                above.shade = uint8_t(52 + (sim.rnd() % 36u));
+            } else if (abovePeek.id == Material::Empty && (sim.rnd() % 28u) == 0 && sim.drinkFromRoot(x, y)) {
+                Cell& above = sim.at(x, y - 1);
+                sim.become(above, x, y - 1, Material::Plant, 0);
+                const int heading = int(sim.rnd() % 3u) - 1;
+                const uint32_t jitter = sim.rnd() % 36u;
+                if (heading < 0) above.shade = uint8_t(jitter);
+                else if (heading > 0) above.shade = uint8_t(114 + jitter);
+                else above.shade = uint8_t(52 + jitter);
+            }
         }
+        return false;
     }
 
-    if (self.id == Material::Plant) {
-        if (smolder(x, y)) return true;
+    static bool plant(ParticleSimulator& sim, int x, int y) {
+        Cell& self = sim.at(x, y);
+        if (sim.smolder(x, y)) return true;
         const bool leaf = self.shade >= 200;
         const bool tip = y == 0 ||
-            (peek(x, y - 1).id != Material::Plant &&
-             peek(x, y - 1).id != Material::Wood);
-        if (!leaf && self.life == 0 && tip && rooted(x, y) && (rnd() % 10u) == 0) growTree(x, y);
+            (sim.peek(x, y - 1).id != Material::Plant &&
+             sim.peek(x, y - 1).id != Material::Wood);
+        if (!leaf && self.life == 0 && tip && sim.rooted(x, y) && (sim.rnd() % 10u) == 0) sim.growTree(x, y);
         if (!leaf && self.life == 0 && y > 0) {
-            const Material above = peek(x, y - 1).id;
-            if ((above == Material::Plant || above == Material::Wood) && (rnd() % 18u) == 0) {
-                become(self, x, y, Material::Wood, 0);
+            const Material above = sim.peek(x, y - 1).id;
+            if ((above == Material::Plant || above == Material::Wood) && (sim.rnd() % 18u) == 0) {
+                sim.become(self, x, y, Material::Wood, 0);
             }
         }
+        return false;
     }
 
-    if (self.id == Material::Ember && self.life <= 22) {
-        constexpr int kLandingOrder[] = {2, 0, 1, 3};
-        for (int direction : kLandingOrder) {
-            int nx = 0;
-            int ny = 0;
-            if (!neighborAt(x, y, direction, nx, ny)) continue;
-            if (peek(nx, ny).id == Material::Gunpowder) {
-                explode(nx, ny);
-                return true;
+    static bool ember(ParticleSimulator& sim, int x, int y) {
+        const Cell& self = sim.at(x, y);
+        if (self.life <= 22) {
+            constexpr int kLandingOrder[] = {2, 0, 1, 3};
+            for (int direction : kLandingOrder) {
+                int nx = 0;
+                int ny = 0;
+                if (!sim.neighborAt(x, y, direction, nx, ny)) continue;
+                if (sim.peek(nx, ny).id == Material::Gunpowder) {
+                    sim.explode(nx, ny);
+                    return true;
+                }
             }
         }
+        return false;
     }
 
-    if (self.id == Material::Fire || self.id == Material::Lava) {
+    static bool detonateGunpowderAround(ParticleSimulator& sim, int x, int y) {
         for (int i = 0; i < 4; ++i) {
             int nx = 0;
             int ny = 0;
-            if (!neighborAt(x, y, i, nx, ny)) continue;
-            if (peek(nx, ny).id == Material::Gunpowder) {
-                explode(nx, ny);
+            if (!sim.neighborAt(x, y, i, nx, ny)) continue;
+            if (sim.peek(nx, ny).id == Material::Gunpowder) {
+                sim.explode(nx, ny);
                 return true;
             }
         }
-        if (self.id == Material::Lava) radiate(x, y, 6, 6);
-        else if (!self.oilFlame) radiate(x, y, 3, 4);
-        else if (((m_frame + self.shade) & 1u) == 0) radiate(x, y, 2, 2);
+        return false;
     }
 
-    if (self.id == Material::Metal) {
+    static bool fire(ParticleSimulator& sim, int x, int y) {
+        if (detonateGunpowderAround(sim, x, y)) return true;
+        const Cell& self = sim.at(x, y);
+        if (!self.oilFlame) sim.radiate(x, y, 3, 4);
+        else if (((sim.m_frame + self.shade) & 1u) == 0) sim.radiate(x, y, 2, 2);
+        return false;
+    }
+
+    static bool lava(ParticleSimulator& sim, int x, int y) {
+        if (detonateGunpowderAround(sim, x, y)) return true;
+        sim.radiate(x, y, 6, 6);
+        return false;
+    }
+
+    static bool stone(ParticleSimulator& sim, int x, int y) {
+        Cell& self = sim.at(x, y);
+        if (self.life > 0) {
+            if ((sim.m_frame & 1u) == 0 && self.life > 0) --self.life;
+            sim.radiate(x, y, std::max(1, int(self.life) / 40), 5);
+        }
+        return false;
+    }
+
+    static bool metal(ParticleSimulator& sim, int x, int y) {
+        Cell& self = sim.at(x, y);
+        const MaterialInfo& metalInfo = infoOf(Material::Metal);
         int sourceHeat = 0;
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
                 const int nx = x + dx;
                 const int ny = y + dy;
-                if (!inBounds(nx, ny)) continue;
-                const Cell& nb = peek(nx, ny);
+                if (!sim.inBounds(nx, ny)) continue;
+                const Cell& nb = sim.peek(nx, ny);
                 const bool cardinal = dx == 0 || dy == 0;
                 if (cardinal) {
                     if (nb.id == Material::Lava) sourceHeat = std::max(sourceHeat, 238);
@@ -1157,100 +1213,105 @@ bool ParticleSimulator::react(int x, int y) {
                     else if (nb.id == Material::Ember) sourceHeat = std::max(sourceHeat, 105);
                     else if (nb.id == Material::Stone && nb.life > self.heat) sourceHeat = std::max(sourceHeat, int(nb.life));
                     if (self.heat >= 135 && nb.id == Material::Gunpowder) {
-                        explode(nx, ny);
+                        sim.explode(nx, ny);
                         return true;
                     }
                 }
                 if (nb.id == Material::Metal && int(self.heat) >= int(nb.heat) + 2) {
-                    Cell& otherMetal = at(nx, ny);
-                    const int step = (int(self.heat) - int(otherMetal.heat)) / 2;
+                    Cell& otherMetal = sim.at(nx, ny);
+                    const int step = (int(self.heat) - int(otherMetal.heat)) /
+                        std::max(1, int(metalInfo.specificHeat));
                     if (step > 0) {
                         self.heat = uint8_t(int(self.heat) - step);
                         otherMetal.heat = uint8_t(std::min(240, int(otherMetal.heat) + step));
-                        touch(x, y);
-                        touch(nx, ny);
+                        sim.touch(x, y);
+                        sim.touch(nx, ny);
                     }
                 }
             }
         }
         if (sourceHeat > int(self.heat)) {
-            const int gain = std::max(2, (sourceHeat - int(self.heat)) / 3);
+            const int gain = std::max(2, (sourceHeat - int(self.heat)) / kMetalSourceHeatDivisor);
             self.heat = uint8_t(std::min(sourceHeat, int(self.heat) + gain));
-            touch(x, y);
+            sim.touch(x, y);
         } else if (self.heat > 0) {
             const uint32_t mask = self.heat > 120 ? 11u : 19u;
-            if ((m_frame % mask) == 0) {
+            if ((sim.m_frame % mask) == 0) {
                 --self.heat;
-                touch(x, y);
+                sim.touch(x, y);
             }
         }
-        if (self.heat >= 90) radiate(x, y, std::max(1, int(self.heat) / 42), 4);
+        if (self.heat >= 90) sim.radiate(x, y, std::max(1, int(self.heat) / 42), 4);
+        return false;
     }
 
-    if (self.id == Material::Spark) {
+    static bool spark(ParticleSimulator& sim, int x, int y) {
+        Cell& self = sim.at(x, y);
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
                 const int nx = x + dx;
                 const int ny = y + dy;
-                if (!inBounds(nx, ny)) continue;
-                const Cell& nb = peek(nx, ny);
+                if (!sim.inBounds(nx, ny)) continue;
+                const Cell& nb = sim.peek(nx, ny);
                 if (nb.id == Material::Metal) {
-                    if (nb.charge == 0) energize(nx, ny, 255);
-                    become(self, x, y, Material::Empty, 0);
+                    if (nb.charge == 0) sim.energize(nx, ny, 255);
+                    sim.become(self, x, y, Material::Empty, 0);
                     return true;
                 }
                 if (nb.id == Material::Water) {
                     if (nb.life >= kBrineThreshold) {
-                        if (nb.charge == 0) energize(nx, ny, 180);
-                        become(self, x, y, Material::Empty, 0);
+                        if (nb.charge == 0) sim.energize(nx, ny, 180);
+                        sim.become(self, x, y, Material::Empty, 0);
                         return true;
                     }
-                    Cell& water = at(nx, ny);
-                    become(water, nx, ny, Material::Gas, uint8_t(210 + (rnd() % 45u)));
+                    Cell& water = sim.at(nx, ny);
+                    sim.become(water, nx, ny, Material::Gas, uint8_t(210 + (sim.rnd() % 45u)));
                     if (self.life > 6) self.life -= 6;
                     else {
-                        become(self, x, y, Material::Empty, 0);
+                        sim.become(self, x, y, Material::Empty, 0);
                         return true;
                     }
                     continue;
                 }
                 if (nb.id == Material::Gunpowder) {
-                    explode(nx, ny);
+                    sim.explode(nx, ny);
                     return true;
                 }
                 if (nb.id == Material::Sand) {
-                    fuseSand(nx, ny);
-                    spawn(x, y - 1, Material::Ember, uint8_t(14 + (rnd() % 12u)));
-                    become(self, x, y, Material::Empty, 0);
+                    sim.fuseSand(nx, ny);
+                    sim.spawn(x, y - 1, Material::Ember, uint8_t(14 + (sim.rnd() % 12u)));
+                    sim.become(self, x, y, Material::Empty, 0);
                     return true;
                 }
                 if (nb.id == Material::Oil ||
                     ((dx == 0 || dy == 0) && (nb.id == Material::Wood || nb.id == Material::Plant))) {
-                    heatFuel(at(nx, ny), nx, ny, nb.id == Material::Oil ? kOilIgnition : 16);
-                    become(self, x, y, Material::Empty, 0);
+                    const int gain = nb.id == Material::Oil ? int(infoOf(Material::Oil).ignite) : 16;
+                    sim.heatFuel(sim.at(nx, ny), nx, ny, gain);
+                    sim.become(self, x, y, Material::Empty, 0);
                     return true;
                 }
                 if (nb.id == Material::Gas) {
-                    Cell& fuel = at(nx, ny);
-                    become(fuel, nx, ny, Material::Fire, uint8_t(75 + (rnd() % 35u)));
-                    spawn(nx, ny - 1, Material::Smoke, uint8_t(40 + (rnd() % 30u)));
-                    shove(nx, ny, 4, 3, 3, false);
-                    become(self, x, y, Material::Empty, 0);
+                    Cell& fuel = sim.at(nx, ny);
+                    sim.become(fuel, nx, ny, Material::Fire, uint8_t(75 + (sim.rnd() % 35u)));
+                    sim.spawn(nx, ny - 1, Material::Smoke, uint8_t(40 + (sim.rnd() % 30u)));
+                    sim.shove(nx, ny, 4, 3, 3, false);
+                    sim.become(self, x, y, Material::Empty, 0);
                     return true;
                 }
             }
         }
+        return false;
     }
 
-    if (self.id == Material::Gas) {
+    static bool gas(ParticleSimulator& sim, int x, int y) {
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
                 const int nx = x + dx;
                 const int ny = y + dy;
-                if (!inBounds(nx, ny)) continue;
-                const Cell& nb = peek(nx, ny);
+                if (!sim.inBounds(nx, ny)) continue;
+                const Cell& nb = sim.peek(nx, ny);
                 const bool hot = nb.burn > 0 || nb.id == Material::Fire ||
                     nb.id == Material::Lava ||
                     nb.id == Material::Ember ||
@@ -1258,27 +1319,73 @@ bool ParticleSimulator::react(int x, int y) {
                     (nb.id == Material::Metal && (nb.charge > kRefractory || nb.heat >= 180)) ||
                     (nb.id == Material::Water && nb.charge > kRefractory);
                 if (!hot) continue;
-                become(self, x, y, Material::Fire, uint8_t(42 + (rnd() % 32u)));
-                if ((rnd() % 5u) == 0) spawn(x, y - 1, Material::Steam, uint8_t(36 + (rnd() % 24u)));
-                if ((rnd() & 3u) == 0) shove(x, y, 5, 3, 4, false);
+                Cell& self = sim.at(x, y);
+                sim.become(self, x, y, Material::Fire, uint8_t(42 + (sim.rnd() % 32u)));
+                if ((sim.rnd() % 5u) == 0) sim.spawn(x, y - 1, Material::Steam, uint8_t(36 + (sim.rnd() % 24u)));
+                if ((sim.rnd() & 3u) == 0) sim.shove(x, y, 5, 3, 4, false);
                 return true;
             }
         }
+        return false;
     }
 
-    if (self.id == Material::Glass) {
+    static bool glass(ParticleSimulator& sim, int x, int y) {
         for (int i = 0; i < 4; ++i) {
             int nx = 0;
             int ny = 0;
-            if (!neighborAt(x, y, i, nx, ny)) continue;
-            const Cell& water = peek(nx, ny);
-            if (water.id != Material::Water || water.life >= kBrineThreshold || water.heat >= 40) continue;
-            quench(x, y);
+            if (!sim.neighborAt(x, y, i, nx, ny)) continue;
+            const Cell& water = sim.peek(nx, ny);
+            if (water.id != Material::Water || water.life >= kBrineThreshold || water.heat >= kGlassShockHeat) continue;
+            sim.quench(x, y);
             return true;
         }
+        return false;
     }
+};
 
-    return false;
+namespace {
+
+using ReactFn = bool (*)(ParticleSimulator&, int, int);
+constexpr ReactFn kReactHandlers[] = {
+    nullptr,                 // Empty
+    &ReactHandlers::sand,    // Sand
+    &ReactHandlers::water,   // Water
+    &ReactHandlers::salt,    // Salt
+    &ReactHandlers::wood,    // Wood
+    &ReactHandlers::fire,    // Fire
+    &ReactHandlers::smoke,   // Smoke
+    &ReactHandlers::ember,   // Ember
+    &ReactHandlers::steam,   // Steam
+    &ReactHandlers::gunpowder,  // Gunpowder
+    &ReactHandlers::oil,     // Oil
+    &ReactHandlers::lava,    // Lava
+    &ReactHandlers::stone,   // Stone
+    &ReactHandlers::acid,    // Acid
+    &ReactHandlers::plant,   // Plant
+    &ReactHandlers::glass,   // Glass
+    &ReactHandlers::metal,   // Metal
+    &ReactHandlers::spark,   // Spark
+    &ReactHandlers::gas,     // Gas
+};
+static_assert(std::size(kReactHandlers) == static_cast<size_t>(Material::Count),
+              "every Material needs exactly one row in kReactHandlers");
+
+ReactFn reactHandler(Material material) {
+    const auto id = static_cast<size_t>(material);
+    return id < std::size(kReactHandlers) ? kReactHandlers[id] : nullptr;
+}
+
+}  // namespace
+
+bool ParticleSimulator::hasReactHandler(Material material) {
+    return reactHandler(material) != nullptr;
+}
+
+bool ParticleSimulator::react(int x, int y) {
+    if (reactPrelude(x, y)) return true;
+    const Cell& self = at(x, y);
+    const ReactFn handler = reactHandler(self.id);
+    return handler != nullptr && handler(*this, x, y);
 }
 
 bool ParticleSimulator::trySwap(int x, int y, int nx, int ny) {
@@ -1475,9 +1582,7 @@ void ParticleSimulator::moveSpark(int x, int y) {
             const int ny = y + dy;
             if (!inBounds(nx, ny)) continue;
             const Cell& nb = peek(nx, ny);
-            const bool conductor = nb.id == Material::Metal ||
-                (nb.id == Material::Water && nb.life >= kBrineThreshold);
-            if (!conductor) continue;
+            if (!conducts(nb)) continue;
             const int sx = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
             const int sy = dy > 0 ? 1 : (dy < 0 ? -1 : 0);
             if (trySwap(x, y, x + sx, y + sy)) return;
@@ -1568,8 +1673,7 @@ void ParticleSimulator::stepElectricity(int minX, int minY, int maxX, int maxY) 
             for (int localY = 0; localY < kChunkSize; ++localY) {
                 for (int localX = 0; localX < kChunkSize; ++localX) {
                     const Cell& cell = chunk.cells[localY * kChunkSize + localX];
-                    if (cell.charge > kRefractory &&
-                        (cell.id == Material::Metal || cell.id == Material::Water)) {
+                    if (cell.charge > kRefractory && conducts(cell)) {
                         wave.push_back(Pulse{x0 + localX, y0 + localY, cell.charge});
                     }
                 }
@@ -1579,15 +1683,14 @@ void ParticleSimulator::stepElectricity(int minX, int minY, int maxX, int maxY) 
 
         for (const Pulse& p : wave) {
             const Cell& current = peek(p.x, p.y);
-            if ((current.id != Material::Metal && current.id != Material::Water) ||
-                current.charge <= kRefractory) {
+            if (!conducts(current) || current.charge <= kRefractory) {
                 continue;
             }
             const Material srcId = current.id;
             Cell& src = at(p.x, p.y);
             src.charge = kRefractory;
             if (srcId == Material::Metal && (rnd() & 3u) == 0 && src.heat < 125) ++src.heat;
-            if (srcId == Material::Water && (rnd() & 7u) == 0 && src.heat < 120) ++src.heat;
+            if (srcId == Material::Water && (rnd() & 7u) == 0 && src.heat < infoOf(Material::Water).boilAt) ++src.heat;
             touch(p.x, p.y);
 
             bool excitedAny = false;
@@ -1636,7 +1739,7 @@ void ParticleSimulator::stepElectricity(int minX, int minY, int maxX, int maxY) 
                         continue;
                     }
                     if (nb.id == Material::Oil) {
-                        heatFuel(at(nx, ny), nx, ny, kOilIgnition);
+                        heatFuel(at(nx, ny), nx, ny, infoOf(Material::Oil).ignite);
                         continue;
                     }
                     if (srcId == Material::Metal && nb.id == Material::Sand &&
@@ -1663,9 +1766,7 @@ void ParticleSimulator::stepElectricity(int minX, int minY, int maxX, int maxY) 
                         const int ty = p.y + dy;
                         if (!inBounds(tx, ty)) continue;
                         const Cell& target = peek(tx, ty);
-                        const bool ready = (target.id == Material::Metal ||
-                            (target.id == Material::Water && target.life >= kBrineThreshold)) &&
-                            target.charge == 0;
+                        const bool ready = conducts(target) && target.charge == 0;
                         if (!ready) continue;
                         const Material mid = peek(p.x + dx / 2, p.y + dy / 2).id;
                         if (mid != Material::Empty && mid != Material::Gas && mid != Material::Spark) continue;
@@ -1796,7 +1897,7 @@ ParticleSimulator::SmolderHeat ParticleSimulator::smolderHeat(int x, int y, bool
         const Cell& other = at(nx, ny);
         if (heatingOil && other.oilFlame) continue;
         if (heatingOil && other.id == Material::Oil && other.burn > 0) {
-            return {1, kOilIgnition / 2};
+            return {1, int(infoOf(Material::Oil).ignite) / 2};
         }
         if (other.id == Material::Lava || other.id == Material::Fire ||
             (other.id == Material::Metal && other.heat >= 150)) {
@@ -1838,7 +1939,7 @@ bool ParticleSimulator::smolder(int x, int y) {
     Cell& self = at(x, y);
     const bool oil = self.id == Material::Oil;
     const bool exposed = !oil || oilExposed(x, y);
-    if (oil && exposed && self.life == kOilIgnition) return heatFuel(self, x, y, 0);
+    if (oil && exposed && self.life == infoOf(Material::Oil).ignite) return heatFuel(self, x, y, 0);
     const SmolderHeat heating = exposed ? smolderHeat(x, y, oil) : SmolderHeat{};
     if (heating.period == 0) {
         if ((m_frame & 7u) == 0) {
@@ -1926,8 +2027,9 @@ bool ParticleSimulator::heatFuel(Cell& fuel, int x, int y, int gain) {
     }
 
     const bool oil = fuel.id == Material::Oil;
-    const int ignition = oil ? kOilIgnition : (fuel.id == Material::Plant ? kPlantIgnition :
-        kWoodIgnition - kOilIgnitionBonus * int(fuel.oilSoak));
+    int ignition = infoOf(fuel.id).ignite;
+    if (ignition == 0) return false;
+    if (fuel.id == Material::Wood) ignition -= kOilIgnitionBonus * int(fuel.oilSoak);
     if (oil && fuel.life == 0 && gain > 0) touch(x, y);
     fuel.life = uint8_t(std::min(ignition, int(fuel.life) + gain));
     if (fuel.life < ignition) {
@@ -1977,7 +2079,6 @@ void ParticleSimulator::emitOilFlame(int x, int y) {
 
 void ParticleSimulator::radiate(int x, int y, int power, int reach) {
     if (power < 1 || reach < 1) return;
-    constexpr int kBake = 120;
     for (int dy = -reach; dy <= reach; ++dy) {
         for (int dx = -reach; dx <= reach; ++dx) {
             const int dist = std::max(std::abs(dx), std::abs(dy));
@@ -1992,11 +2093,13 @@ void ParticleSimulator::radiate(int x, int y, int power, int reach) {
             Cell& other = at(nx, ny);
             const int gain = std::max(1, power - dist + 1);
             if (other.id == Material::Sand) {
+                const int meltAt = int(infoOf(Material::Sand).meltAt);
                 other.life = uint8_t(std::min(255, int(other.life) + gain));
-                if (other.life >= kBake) become(other, nx, ny, Material::Glass, 0);
+                if (other.life >= meltAt) become(other, nx, ny, Material::Glass, 0);
             } else if (other.id == Material::Gunpowder) {
+                const int ignite = int(infoOf(Material::Gunpowder).ignite);
                 other.life = uint8_t(std::min(255, int(other.life) + std::max(1, gain / 2)));
-                if (other.life >= 80) {
+                if (other.life >= ignite) {
                     explode(nx, ny);
                     return;
                 }

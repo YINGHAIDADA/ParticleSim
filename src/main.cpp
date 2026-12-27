@@ -35,6 +35,12 @@ EM_JS(void, webStatus, (const char* message), {
 EM_JS(bool, webCanvasFocused, (), {
     return !document.hidden && document.activeElement === Module['canvas'];
 });
+EM_JS(void, webSyncPersistentFilesystem, (), {
+    if (typeof FS === 'undefined' || typeof FS.syncfs !== 'function') return;
+    FS.syncfs(false, function (err) {
+        if (err) console.error('ParticleSim: IndexedDB sync failed', err);
+    });
+});
 #endif
 
 struct WindowDelete {
@@ -123,7 +129,8 @@ public:
         applyCursor();
 
 #ifdef __EMSCRIPTEN__
-        m_SavePath = "particlesim_quick.psim";
+        // /data is an IDBFS mount prepared by web/shell.html, so quick saves survive a reload.
+        m_SavePath = "/data/quick.psim";
 #else
         char* prefPath = SDL_GetPrefPath("ParticleSim", "ParticleSim");
         if (prefPath != nullptr) {
@@ -346,6 +353,9 @@ private:
 
     void quickSave() {
         if (m_Simulation->saveToFile(m_SavePath)) {
+#ifdef __EMSCRIPTEN__
+            webSyncPersistentFilesystem();
+#endif
             SPDLOG_INFO("quick save -> {}", m_SavePath);
             setNotice("saved");
         } else {

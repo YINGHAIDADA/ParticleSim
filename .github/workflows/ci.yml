@@ -16,3 +16,29 @@ jobs:
         run: cmake --build build-test --parallel
       - name: Run CTest
         run: ctest --test-dir build-test --output-on-failure
+
+  web-build:
+    name: WebAssembly build (Emscripten)
+    runs-on: ubuntu-latest
+    container:
+      image: emscripten/emsdk:4.0.8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure web build
+        run: emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release -DPARTICLESIM_BUILD_TESTS=OFF
+      - name: Build web bundle
+        run: cmake --build build-web --parallel
+      - name: Check bundle artifacts
+        run: |
+          test -s build-web/ParticleSim.html
+          test -s build-web/ParticleSim.js
+          test -s build-web/ParticleSim.wasm
+          ls -l build-web/ParticleSim.html build-web/ParticleSim.js build-web/ParticleSim.wasm
+      - name: Upload web bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: particlesim-web
+          path: |
+            build-web/ParticleSim.html
+            build-web/ParticleSim.js
+            build-web/ParticleSim.wasm

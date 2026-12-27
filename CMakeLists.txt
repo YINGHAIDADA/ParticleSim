@@ -121,8 +121,10 @@ if(EMSCRIPTEN)
         -sMIN_WEBGL_VERSION=2
         -sMAX_WEBGL_VERSION=2
         -sALLOW_MEMORY_GROWTH=1
+        -sFORCE_FILESYSTEM=1
         -sENVIRONMENT=web
         -sEXIT_RUNTIME=1
+        -lidbfs.js
         "SHELL:--shell-file \"${web_shell}\""
     )
     return()
