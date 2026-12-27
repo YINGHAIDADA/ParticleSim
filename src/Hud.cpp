@@ -37,6 +37,8 @@ constexpr Material kPalette[] = {
     Material::Metal,
     Material::Acid,
     Material::Spark,
+    Material::Glass,
+    Material::Gas,
 };
 
 // 5x7 glyphs, bit 4 is the left pixel. Indexed as '0'-'9' then 'A'-'Z'.
@@ -240,6 +242,14 @@ void formatZoom(float zoom, char* text, int size) {
     const CanvasGrid grid = canvasGrid(0.f, 0.f, zoom, 1, 1);
     if (grid.cellsPerPixel > 1) std::snprintf(text, size_t(std::max(size, 0)), "1/%d", grid.cellsPerPixel);
     else std::snprintf(text, size_t(std::max(size, 0)), "%dX", grid.pixelsPerCell);
+}
+
+void formatSpeed(float speed, char* text, int size) {
+    if (speed < 1.f) {
+        std::snprintf(text, size_t(std::max(size, 0)), "1/%dX", int(std::lround(1.f / speed)));
+    } else {
+        std::snprintf(text, size_t(std::max(size, 0)), "%dX", int(std::lround(speed)));
+    }
 }
 
 namespace {
@@ -466,7 +476,8 @@ void drawHud(
     float zoom,
     CanvasTool tool,
     ShapeForm form,
-    ShapeStyle style
+    ShapeStyle style,
+    bool showPerf
 ) {
     if (width < kPanelWidth || height < 32) return;
 
@@ -520,5 +531,24 @@ void drawHud(
     drawText(pixels, width, height, 8, statusY, line);
     std::snprintf(line, sizeof(line), "R %d", simulation.brushRadius());
     drawText(pixels, width, height, 8, statusY + 12, line);
-    if (!simulation.running()) drawText(pixels, width, height, 8, statusY + 24, "PAUSED");
+    char speedText[12];
+    formatSpeed(simulation.speed(), speedText, int(sizeof(speedText)));
+    std::snprintf(line, sizeof(line), "SPD %s", speedText);
+    drawText(pixels, width, height, 8, statusY + 24, line);
+    if (!simulation.running()) drawText(pixels, width, height, 8, statusY + 36, "PAUSED");
+
+    if (showPerf) {
+        const int ox = kPanelWidth + 6;
+        const int oy = kToolbarHeight + 6;
+        fillRect(pixels, width, height, ox - 3, oy - 3, 118, 51, 12, 12, 14, 210);
+        std::snprintf(line, sizeof(line), "STEP %.2f MS", simulation.lastStepMs());
+        drawText(pixels, width, height, ox, oy, line, 210);
+        std::snprintf(line, sizeof(line), "PUB  %.2f MS", simulation.lastPublishMs());
+        drawText(pixels, width, height, ox, oy + 10, line, 210);
+        std::snprintf(line, sizeof(line), "CH %u/%u", unsigned(simulation.awakeChunkCount()),
+                      unsigned(simulation.chunkCount()));
+        drawText(pixels, width, height, ox, oy + 20, line, 210);
+        std::snprintf(line, sizeof(line), "CELLS %u", unsigned(simulation.cellCount()));
+        drawText(pixels, width, height, ox, oy + 30, line, 210);
+    }
 }

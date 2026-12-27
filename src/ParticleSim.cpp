@@ -3,7 +3,11 @@
 #include "Hud.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
@@ -24,34 +28,42 @@ constexpr int kWoodBurnBase = 120;
 constexpr int kBurnTicksPerSoak = 10;
 
 enum class Phase : uint8_t { Empty, Static, Powder, Liquid, Gas };
+enum class BlastKind : uint8_t { None, Liquid, Loose };
+enum class AwakeKind : uint8_t { Never, WithLife, Always };
+enum class LifeKind : uint8_t { None, Fire, Smoke, Steam, Ember, Spark, Gas };
 
 struct MaterialInfo {
     Phase phase;
     uint8_t density;
     uint8_t r, g, b, a;
     uint8_t jitter;
+    bool dissolves;
+    BlastKind blast;
+    AwakeKind awake;
+    LifeKind life;
 };
 
 constexpr MaterialInfo kMaterials[] = {
-    {Phase::Empty, 0, 0, 0, 0, 0, 0},
-    {Phase::Powder, 4, 150, 100, 50, 255, 18},
-    {Phase::Liquid, 3, 20, 100, 170, 200, 8},
-    {Phase::Powder, 4, 200, 180, 190, 255, 8},
-    {Phase::Static, 9, 60, 40, 20, 255, 8},
-    {Phase::Gas, 1, 150, 20, 0, 255, 0},
-    {Phase::Gas, 1, 50, 50, 50, 180, 6},
-    {Phase::Powder, 4, 200, 120, 20, 255, 10},
-    {Phase::Gas, 1, 220, 220, 250, 160, 4},
-    {Phase::Powder, 4, 60, 60, 60, 255, 6},
-    {Phase::Liquid, 2, 80, 70, 60, 230, 6},
-    {Phase::Liquid, 6, 200, 50, 0, 255, 10},
-    {Phase::Static, 9, 120, 110, 120, 255, 8},
-    {Phase::Liquid, 3, 90, 200, 60, 200, 8},
-    {Phase::Static, 9, 46, 150, 42, 255, 20},
-    {Phase::Static, 9, 214, 232, 242, 120, 8},
-    {Phase::Static, 9, 142, 154, 170, 255, 10},
-    {Phase::Gas, 1, 90, 238, 255, 255, 0},
-    {Phase::Gas, 1, 145, 232, 210, 75, 8},
+    // phase, density, rgb + alpha, jitter, dissolves, blast, awake, life
+    {Phase::Empty, 0, 0, 0, 0, 0, 0, false, BlastKind::None, AwakeKind::Never, LifeKind::None},
+    {Phase::Powder, 4, 150, 100, 50, 255, 18, true, BlastKind::Loose, AwakeKind::WithLife, LifeKind::None},
+    {Phase::Liquid, 3, 20, 100, 170, 200, 8, false, BlastKind::Liquid, AwakeKind::Never, LifeKind::None},
+    {Phase::Powder, 4, 200, 180, 190, 255, 8, true, BlastKind::Loose, AwakeKind::WithLife, LifeKind::None},
+    {Phase::Static, 9, 60, 40, 20, 255, 8, true, BlastKind::None, AwakeKind::Always, LifeKind::None},
+    {Phase::Gas, 1, 150, 20, 0, 255, 0, false, BlastKind::None, AwakeKind::Always, LifeKind::Fire},
+    {Phase::Gas, 1, 50, 50, 50, 180, 6, false, BlastKind::None, AwakeKind::Always, LifeKind::Smoke},
+    {Phase::Powder, 4, 200, 120, 20, 255, 10, true, BlastKind::Loose, AwakeKind::Always, LifeKind::Ember},
+    {Phase::Gas, 1, 220, 220, 250, 160, 4, false, BlastKind::None, AwakeKind::Always, LifeKind::Steam},
+    {Phase::Powder, 4, 60, 60, 60, 255, 6, true, BlastKind::Loose, AwakeKind::WithLife, LifeKind::None},
+    {Phase::Liquid, 2, 80, 70, 60, 230, 6, true, BlastKind::Liquid, AwakeKind::WithLife, LifeKind::None},
+    {Phase::Liquid, 6, 200, 50, 0, 255, 10, false, BlastKind::Loose, AwakeKind::Always, LifeKind::None},
+    {Phase::Static, 9, 120, 110, 120, 255, 8, false, BlastKind::None, AwakeKind::WithLife, LifeKind::None},
+    {Phase::Liquid, 3, 90, 200, 60, 200, 8, false, BlastKind::Liquid, AwakeKind::Always, LifeKind::None},
+    {Phase::Static, 9, 46, 150, 42, 255, 20, true, BlastKind::None, AwakeKind::Always, LifeKind::None},
+    {Phase::Static, 9, 214, 232, 242, 120, 8, false, BlastKind::None, AwakeKind::Never, LifeKind::None},
+    {Phase::Static, 9, 142, 154, 170, 255, 10, false, BlastKind::None, AwakeKind::Never, LifeKind::None},
+    {Phase::Gas, 1, 90, 238, 255, 255, 0, false, BlastKind::None, AwakeKind::Always, LifeKind::Spark},
+    {Phase::Gas, 1, 145, 232, 210, 75, 8, false, BlastKind::None, AwakeKind::Always, LifeKind::Gas},
 };
 
 static_assert(std::size(kMaterials) == static_cast<size_t>(Material::Count));
@@ -71,125 +83,39 @@ int vary(uint8_t base, uint8_t shade, uint8_t amount) {
 }
 
 bool flungByBlast(Material material, bool liquidsOnly) {
-    switch (material) {
-    case Material::Water:
-    case Material::Oil:
-    case Material::Acid:
-        return true;
-    case Material::Sand:
-    case Material::Salt:
-    case Material::Gunpowder:
-    case Material::Ember:
-    case Material::Lava:
-        return !liquidsOnly;
-    case Material::Empty:
-    case Material::Wood:
-    case Material::Fire:
-    case Material::Smoke:
-    case Material::Steam:
-    case Material::Stone:
-    case Material::Plant:
-    case Material::Glass:
-    case Material::Metal:
-    case Material::Spark:
-    case Material::Gas:
-    case Material::Count:
-        return false;
-    }
-    const Material unhandled = material;
-    throw std::logic_error("unhandled material " + std::to_string(int(unhandled)));
+    const MaterialInfo& info = infoOf(material);
+    if (info.blast == BlastKind::Liquid) return true;
+    if (info.blast == BlastKind::Loose) return !liquidsOnly;
+    return false;
 }
 
 bool dissolves(Material material) {
-    switch (material) {
-    case Material::Sand:
-    case Material::Salt:
-    case Material::Wood:
-    case Material::Gunpowder:
-    case Material::Oil:
-    case Material::Ember:
-    case Material::Plant:
-        return true;
-    case Material::Empty:
-    case Material::Water:
-    case Material::Fire:
-    case Material::Smoke:
-    case Material::Steam:
-    case Material::Lava:
-    case Material::Stone:
-    case Material::Acid:
-    case Material::Glass:
-    case Material::Metal:
-    case Material::Spark:
-    case Material::Gas:
-    case Material::Count:
-        return false;
-    }
-    const Material unhandled = material;
-    throw std::logic_error("unhandled material " + std::to_string(int(unhandled)));
+    return infoOf(material).dissolves;
 }
 
 uint8_t lifeFor(Material material, uint32_t noise) {
-    switch (material) {
-    case Material::Fire:
+    switch (infoOf(material).life) {
+    case LifeKind::Fire:
         return uint8_t(130 + (noise % 40));
-    case Material::Smoke:
+    case LifeKind::Smoke:
         return uint8_t(100 + (noise % 80));
-    case Material::Steam:
+    case LifeKind::Steam:
         return uint8_t(70 + (noise % 50));
-    case Material::Ember:
+    case LifeKind::Ember:
         return uint8_t(50 + (noise % 40));
-    case Material::Spark:
+    case LifeKind::Spark:
         return uint8_t(12 + (noise % 12));
-    case Material::Gas:
+    case LifeKind::Gas:
         return uint8_t(200 + (noise % 55));
-    case Material::Empty:
-    case Material::Sand:
-    case Material::Water:
-    case Material::Salt:
-    case Material::Wood:
-    case Material::Gunpowder:
-    case Material::Oil:
-    case Material::Lava:
-    case Material::Stone:
-    case Material::Acid:
-    case Material::Plant:
-    case Material::Glass:
-    case Material::Metal:
-    case Material::Count:
+    case LifeKind::None:
         return 0;
     }
-    const Material unhandled = material;
-    throw std::logic_error("unhandled material " + std::to_string(int(unhandled)));
+    const LifeKind unhandled = infoOf(material).life;
+    throw std::logic_error("unhandled life kind " + std::to_string(int(unhandled)));
 }
 
 bool usesLife(Material material) {
-    switch (material) {
-    case Material::Fire:
-    case Material::Smoke:
-    case Material::Steam:
-    case Material::Ember:
-    case Material::Spark:
-    case Material::Gas:
-        return true;
-    case Material::Empty:
-    case Material::Sand:
-    case Material::Water:
-    case Material::Salt:
-    case Material::Wood:
-    case Material::Gunpowder:
-    case Material::Oil:
-    case Material::Lava:
-    case Material::Stone:
-    case Material::Acid:
-    case Material::Plant:
-    case Material::Glass:
-    case Material::Metal:
-    case Material::Count:
-        return false;
-    }
-    const Material unhandled = material;
-    throw std::logic_error("unhandled material " + std::to_string(int(unhandled)));
+    return infoOf(material).life != LifeKind::None;
 }
 
 }  // namespace
@@ -236,15 +162,63 @@ void ParticleSimulator::setBrushRadius(int radius) {
     m_brush = std::clamp(radius, 1, 48);
 }
 
-void ParticleSimulator::update(float deltaTime) {
-    if (!m_running) return;
-    if (m_intro) m_introTime += deltaTime;
-    m_time += deltaTime;
-    constexpr float kStep = 1.f / 60.f;
-    if (m_time < kStep) return;
+namespace {
+
+constexpr float kFixedStep = 1.f / 60.f;
+constexpr float kStepEpsilon = 1e-6f;
+constexpr float kMaxFrameDelta = 0.25f;
+constexpr int kMaxStepsPerUpdate = 8;
+constexpr float kSpeedSteps[] = {0.25f, 0.5f, 1.f, 2.f, 4.f};
+
+}  // namespace
+
+bool ParticleSimulator::update(float deltaTime) {
+    if (!m_running) return false;
+    const float simulated = std::clamp(deltaTime, 0.f, kMaxFrameDelta) * m_speed;
+    if (m_intro) m_introTime += simulated;
+    m_time += simulated;
+
+    bool stepped = false;
+    int budget = kMaxStepsPerUpdate;
+    while (m_time + kStepEpsilon >= kFixedStep && budget > 0) {
+        playIntro();
+        step();
+        m_time -= kFixedStep;
+        --budget;
+        stepped = true;
+    }
+    // Drop backlog beyond the per-frame budget so a long stall cannot spiral.
+    if (m_time < 0.f) m_time = 0.f;
+    if (m_time > kFixedStep) m_time = kFixedStep;
+    return stepped;
+}
+
+void ParticleSimulator::stepOnce() {
+    if (m_intro) m_introTime += kFixedStep;
     playIntro();
     step();
-    m_time = std::min(m_time - kStep, kStep);
+}
+
+void ParticleSimulator::setSpeed(float speed) {
+    float best = kSpeedSteps[0];
+    float bestDist = std::fabs(speed - best);
+    for (float candidate : kSpeedSteps) {
+        const float dist = std::fabs(speed - candidate);
+        if (dist < bestDist) {
+            best = candidate;
+            bestDist = dist;
+        }
+    }
+    m_speed = best;
+}
+
+void ParticleSimulator::changeSpeed(int direction) {
+    int index = 0;
+    for (int i = 0; i < int(std::size(kSpeedSteps)); ++i) {
+        if (std::fabs(kSpeedSteps[i] - m_speed) < std::fabs(kSpeedSteps[index] - m_speed)) index = i;
+    }
+    index = std::clamp(index + direction, 0, int(std::size(kSpeedSteps)) - 1);
+    m_speed = kSpeedSteps[index];
 }
 
 void ParticleSimulator::paint(int x, int y, int radius, Material material) {
@@ -482,6 +456,7 @@ void ParticleSimulator::playIntro() {
 }
 
 void ParticleSimulator::step() {
+    const auto started = std::chrono::steady_clock::now();
     ++m_frame;
     const int canvasWi = std::max(m_width - hudWidth(), 1);
     const int canvasHi = std::max(m_height - toolbarHeight(), 1);
@@ -502,8 +477,9 @@ void ParticleSimulator::step() {
     const int maxX = hi.x + kMargin;
     const int maxY = hi.y + kMargin;
 
-    std::vector<ChunkKey> keys;
-    keys.reserve(m_chunks.size());
+    std::vector<ChunkKey>& keys = m_keys;
+    keys.clear();
+    if (keys.capacity() < m_chunks.size()) keys.reserve(m_chunks.size());
     for (auto& entry : m_chunks) {
         const ChunkKey key = entry.first;
         if (key.x < minX || key.x > maxX || key.y < minY || key.y > maxY) continue;
@@ -542,8 +518,9 @@ void ParticleSimulator::step() {
 
     stepElectricity(minX, minY, maxX, maxY);
 
-    std::vector<ChunkKey> halos;
-    halos.reserve(keys.size());
+    std::vector<ChunkKey>& halos = m_halos;
+    halos.clear();
+    if (halos.capacity() < keys.size()) halos.reserve(keys.size());
     for (const ChunkKey key : keys) {
         const auto found = m_chunks.find(key);
         if (found == m_chunks.end() || !found->second) continue;
@@ -563,9 +540,11 @@ void ParticleSimulator::step() {
 
     cullBelow(maxY);
     discardEmptyChunks();
+    m_lastStepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 }
 
 void ParticleSimulator::publish() {
+    const auto started = std::chrono::steady_clock::now();
     const int hud = hudWidth();
     const int bar = toolbarHeight();
     const int canvasWi = std::max(m_width - hud, 1);
@@ -774,6 +753,7 @@ void ParticleSimulator::publish() {
         out += 4;
         }
     }
+    m_lastPublishMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 }
 
 void ParticleSimulator::fill(int cx, int cy, int radius, Material material) {
@@ -2320,34 +2300,16 @@ const ParticleSimulator::Chunk* ParticleSimulator::findChunk(int x, int y) const
 
 bool ParticleSimulator::keepsAwake(const Cell& cell) const {
     if (cell.charge > 0 || cell.heat > 0 || cell.burn > 0) return true;
-    switch (cell.id) {
-    case Material::Empty:
-    case Material::Glass:
-    case Material::Metal:
-    case Material::Water:
+    switch (infoOf(cell.id).awake) {
+    case AwakeKind::Never:
         return false;
-    case Material::Stone:
-    case Material::Sand:
-    case Material::Salt:
-    case Material::Gunpowder:
-    case Material::Oil:
+    case AwakeKind::WithLife:
         return cell.life > 0;
-    case Material::Wood:
-    case Material::Plant:
-    case Material::Acid:
-    case Material::Lava:
-    case Material::Fire:
-    case Material::Smoke:
-    case Material::Ember:
-    case Material::Steam:
-    case Material::Spark:
-    case Material::Gas:
+    case AwakeKind::Always:
         return true;
-    case Material::Count:
-        return false;
     }
-    const Material unhandled = cell.id;
-    throw std::logic_error("unhandled material " + std::to_string(int(unhandled)));
+    const AwakeKind unhandled = infoOf(cell.id).awake;
+    throw std::logic_error("unhandled awake kind " + std::to_string(int(unhandled)));
 }
 
 void ParticleSimulator::account(int x, int y, Material oldId, Material newId) {
@@ -2423,7 +2385,8 @@ bool ParticleSimulator::hasSupport(ChunkKey key) const {
 }
 
 void ParticleSimulator::cullBelow(int maxChunkY) {
-    std::vector<ChunkKey> doomed;
+    std::vector<ChunkKey>& doomed = m_doomed;
+    doomed.clear();
     for (const auto& entry : m_chunks) {
         const Chunk& chunk = *entry.second;
         if (!chunk.awake || chunk.anchors > 0) continue;
@@ -2448,4 +2411,372 @@ uint32_t ParticleSimulator::rnd() {
     x ^= x << 5;
     m_rng = x;
     return x;
+}
+
+size_t ParticleSimulator::countMaterial(Material material) const {
+    size_t total = 0;
+    for (const auto& entry : m_chunks) {
+        if (!entry.second) continue;
+        for (const Cell& cell : entry.second->cells) {
+            if (cell.id == material) ++total;
+        }
+    }
+    return total;
+}
+
+size_t ParticleSimulator::awakeChunkCount() const {
+    size_t total = 0;
+    for (const auto& entry : m_chunks) {
+        if (entry.second && entry.second->awake) ++total;
+    }
+    return total;
+}
+
+size_t ParticleSimulator::cellCount() const {
+    size_t total = 0;
+    for (const auto& entry : m_chunks) {
+        if (entry.second) total += entry.second->occupied;
+    }
+    return total;
+}
+
+bool ParticleSimulator::checkInvariants(std::string* error) const {
+    const auto fail = [error](const std::string& message) {
+        if (error) *error = message;
+        return false;
+    };
+    if (m_width <= 0 || m_height <= 0) return fail("invalid dimensions");
+    if (m_pixels.size() != size_t(m_width) * size_t(m_height) * 4) return fail("pixel buffer size mismatch");
+    if (m_brush < 1 || m_brush > 48) return fail("brush radius out of range");
+    for (const auto& entry : m_chunks) {
+        const ChunkKey& key = entry.first;
+        if (!entry.second) return fail("null chunk at key");
+        if (key.x < -1000000 || key.x > 1000000 || key.y < -1000000 || key.y > 1000000) {
+            return fail("chunk key out of range");
+        }
+        const Chunk& chunk = *entry.second;
+        size_t occupied = 0;
+        size_t anchors = 0;
+        for (size_t i = 0; i < size_t(kChunkSize) * kChunkSize; ++i) {
+            const Cell& cell = chunk.cells[i];
+            if (static_cast<uint8_t>(cell.id) >= static_cast<uint8_t>(Material::Count)) {
+                return fail("invalid material id in chunk " + std::to_string(key.x) + "," + std::to_string(key.y));
+            }
+            const bool present = cell.id != Material::Empty && cell.id != Material::Count;
+            if (present) ++occupied;
+            if (present && infoOf(cell.id).phase == Phase::Static) ++anchors;
+        }
+        if (occupied != chunk.occupied) {
+            return fail("occupied mismatch in chunk " + std::to_string(key.x) + "," + std::to_string(key.y));
+        }
+        if (anchors != chunk.anchors) {
+            return fail("anchor mismatch in chunk " + std::to_string(key.x) + "," + std::to_string(key.y));
+        }
+        if (occupied == 0) return fail("empty chunk retained at " + std::to_string(key.x) + "," + std::to_string(key.y));
+    }
+    return true;
+}
+
+namespace {
+
+constexpr char kSaveMagic[4] = {'P', 'S', 'I', 'M'};
+constexpr uint16_t kSaveVersion = 1;
+constexpr size_t kCellsPerChunk = size_t(64) * 64;
+constexpr size_t kCellBytes = 8;
+constexpr int kMaxChunkCoord = 1 << 20;
+constexpr size_t kMaxSaveBytes = size_t(512) * 1024 * 1024;
+constexpr size_t kMinChunkRecordBytes = 4 + 4 + 1 + 2 + kCellBytes;
+
+void putU8(std::vector<uint8_t>& out, uint8_t value) { out.push_back(value); }
+
+void putU16(std::vector<uint8_t>& out, uint16_t value) {
+    out.push_back(uint8_t(value & 0xFFu));
+    out.push_back(uint8_t((value >> 8) & 0xFFu));
+}
+
+void putU32(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(uint8_t(value & 0xFFu));
+    out.push_back(uint8_t((value >> 8) & 0xFFu));
+    out.push_back(uint8_t((value >> 16) & 0xFFu));
+    out.push_back(uint8_t((value >> 24) & 0xFFu));
+}
+
+void putI32(std::vector<uint8_t>& out, int32_t value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    putU32(out, bits);
+}
+
+void putF32(std::vector<uint8_t>& out, float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    putU32(out, bits);
+}
+
+class ByteReader {
+public:
+    explicit ByteReader(std::span<const uint8_t> bytes) : m_bytes(bytes) {}
+
+    bool ok() const { return m_ok; }
+    size_t remaining() const { return m_ok ? m_bytes.size() - m_pos : 0; }
+
+    bool take(void* dst, size_t count) {
+        if (!m_ok || count > remaining()) {
+            m_ok = false;
+            return false;
+        }
+        if (count != 0) std::memcpy(dst, m_bytes.data() + m_pos, count);
+        m_pos += count;
+        return true;
+    }
+
+    uint8_t u8() {
+        uint8_t value = 0;
+        take(&value, 1);
+        return value;
+    }
+
+    uint16_t u16() {
+        uint8_t raw[2] = {};
+        if (!take(raw, 2)) return 0;
+        return uint16_t(uint16_t(raw[0]) | (uint16_t(raw[1]) << 8));
+    }
+
+    uint32_t u32() {
+        uint8_t raw[4] = {};
+        if (!take(raw, 4)) return 0;
+        return uint32_t(raw[0]) | (uint32_t(raw[1]) << 8) | (uint32_t(raw[2]) << 16) | (uint32_t(raw[3]) << 24);
+    }
+
+    int32_t i32() {
+        const uint32_t bits = u32();
+        int32_t value = 0;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
+    float f32() {
+        const uint32_t bits = u32();
+        float value = 0.f;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
+private:
+    std::span<const uint8_t> m_bytes;
+    size_t m_pos = 0;
+    bool m_ok = true;
+};
+
+}  // namespace
+
+std::vector<uint8_t> ParticleSimulator::saveState() const {
+    static_assert(sizeof(Cell) == kCellBytes, "save format expects an 8-byte cell");
+    std::vector<uint8_t> out;
+    out.reserve(400 + m_chunks.size() * 512);
+    out.insert(out.end(), kSaveMagic, kSaveMagic + 4);
+    putU16(out, kSaveVersion);
+    putU16(out, 0);
+    putU32(out, uint32_t(m_width));
+    putU32(out, uint32_t(m_height));
+    putU32(out, m_frame);
+    putU32(out, m_rng);
+    putF32(out, m_time);
+    putF32(out, m_speed);
+    putF32(out, m_introTime);
+    putF32(out, m_viewX);
+    putF32(out, m_viewY);
+    putF32(out, m_viewZoom);
+    putU32(out, uint32_t(m_brush));
+    putU32(out, uint32_t(m_material));
+    putU32(out, uint32_t((m_intro ? 1u : 0u) | (m_fuseLit ? 2u : 0u)));
+    putU32(out, uint32_t(m_lettersLit));
+    putU32(out, uint32_t(m_letterCount));
+    putI32(out, m_lavaX);
+    putI32(out, m_lavaY);
+    putI32(out, m_fuseX);
+    putI32(out, m_fuseY);
+    putI32(out, m_stageLeft);
+    putI32(out, m_stageTop);
+    putI32(out, m_stageRight);
+    putI32(out, m_stageBottom);
+    for (const IntroLetter& letter : m_letters) {
+        putI32(out, letter.x);
+        putI32(out, letter.y);
+        putI32(out, letter.w);
+        putI32(out, letter.h);
+    }
+
+    std::vector<ChunkKey> order;
+    order.reserve(m_chunks.size());
+    for (const auto& entry : m_chunks) {
+        if (entry.second && entry.second->occupied > 0) order.push_back(entry.first);
+    }
+    std::sort(order.begin(), order.end(), [](const ChunkKey& a, const ChunkKey& b) {
+        return a.x != b.x ? a.x < b.x : a.y < b.y;
+    });
+    putU32(out, uint32_t(order.size()));
+    for (const ChunkKey& key : order) {
+        const Chunk& chunk = *m_chunks.at(key);
+        putI32(out, key.x);
+        putI32(out, key.y);
+        const uint8_t chunkFlags = uint8_t((chunk.awake ? 1u : 0u) | (chunk.dirty ? 2u : 0u) |
+            (chunk.restless ? 4u : 0u) | (chunk.woken ? 8u : 0u) | (chunk.hasCharge ? 16u : 0u));
+        putU8(out, chunkFlags);
+        size_t index = 0;
+        while (index < kCellsPerChunk) {
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(&chunk.cells[index]);
+            size_t run = 1;
+            while (index + run < kCellsPerChunk &&
+                   std::memcmp(base, &chunk.cells[index + run], kCellBytes) == 0) {
+                ++run;
+            }
+            putU16(out, uint16_t(run));
+            out.insert(out.end(), base, base + kCellBytes);
+            index += run;
+        }
+    }
+    return out;
+}
+
+bool ParticleSimulator::loadState(std::span<const uint8_t> bytes) {
+    if (bytes.size() < 16 || bytes.size() > kMaxSaveBytes) return false;
+    ByteReader in(bytes);
+    char magic[4] = {};
+    if (!in.take(magic, 4) || std::memcmp(magic, kSaveMagic, 4) != 0) return false;
+    const uint16_t version = in.u16();
+    (void)in.u16();
+    if (version != kSaveVersion) return false;
+    const uint32_t width = in.u32();
+    const uint32_t height = in.u32();
+    if (width == 0 || height == 0 || width > (1u << 20) || height > (1u << 20)) return false;
+    const uint32_t frame = in.u32();
+    const uint32_t rng = in.u32();
+    if (rng == 0) return false;
+    const float time = in.f32();
+    const float speed = in.f32();
+    const float introTime = in.f32();
+    const float viewX = in.f32();
+    const float viewY = in.f32();
+    const float viewZoom = in.f32();
+    const int brush = int(in.u32());
+    const uint32_t materialRaw = in.u32();
+    const uint32_t flags = in.u32();
+    const int lettersLit = int(in.u32());
+    const int letterCount = int(in.u32());
+    if (!in.ok()) return false;
+    if (!std::isfinite(time) || !std::isfinite(speed) || !std::isfinite(introTime)) return false;
+    if (!std::isfinite(viewX) || !std::isfinite(viewY) || !std::isfinite(viewZoom) || viewZoom <= 0.f) return false;
+    if (speed < 0.1f || speed > 16.f || brush < 1 || brush > 48) return false;
+    if (materialRaw >= uint32_t(Material::Count)) return false;
+    if (lettersLit < 0 || lettersLit > 16 || letterCount < 0 || letterCount > 16) return false;
+    if ((flags & ~3u) != 0) return false;
+
+    int lavaX = in.i32();
+    int lavaY = in.i32();
+    int fuseX = in.i32();
+    int fuseY = in.i32();
+    int stageLeft = in.i32();
+    int stageTop = in.i32();
+    int stageRight = in.i32();
+    int stageBottom = in.i32();
+    IntroLetter letters[16]{};
+    for (IntroLetter& letter : letters) {
+        letter.x = in.i32();
+        letter.y = in.i32();
+        letter.w = in.i32();
+        letter.h = in.i32();
+    }
+    const uint32_t chunkTotal = in.u32();
+    if (!in.ok()) return false;
+    if (size_t(chunkTotal) > in.remaining() / kMinChunkRecordBytes) return false;
+
+    std::unordered_map<ChunkKey, std::unique_ptr<Chunk>, ChunkKeyHash> loaded;
+    loaded.reserve(std::min<size_t>(chunkTotal, 4096));
+    for (uint32_t index = 0; index < chunkTotal; ++index) {
+        const int keyX = in.i32();
+        const int keyY = in.i32();
+        const uint8_t chunkFlags = in.u8();
+        if (!in.ok()) return false;
+        if (keyX < -kMaxChunkCoord || keyX > kMaxChunkCoord || keyY < -kMaxChunkCoord || keyY > kMaxChunkCoord) {
+            return false;
+        }
+        const ChunkKey key{keyX, keyY};
+        if (loaded.find(key) != loaded.end()) return false;
+        auto chunk = std::make_unique<Chunk>();
+        chunk->awake = (chunkFlags & 1u) != 0;
+        chunk->woken = (chunkFlags & 8u) != 0;
+        size_t filled = 0;
+        uint16_t occupied = 0;
+        uint16_t anchors = 0;
+        bool hasCharge = false;
+        while (filled < kCellsPerChunk) {
+            const uint16_t run = in.u16();
+            uint8_t raw[kCellBytes] = {};
+            if (!in.take(raw, kCellBytes)) return false;
+            if (run == 0 || run > kCellsPerChunk - filled) return false;
+            Cell cell{};
+            std::memcpy(&cell, raw, kCellBytes);
+            if (static_cast<uint8_t>(cell.id) >= static_cast<uint8_t>(Material::Count)) return false;
+            const bool present = cell.id != Material::Empty && cell.id != Material::Count;
+            if (present) occupied = uint16_t(occupied + run);
+            if (present && infoOf(cell.id).phase == Phase::Static) anchors = uint16_t(anchors + run);
+            if (cell.charge > 0) hasCharge = true;
+            for (uint16_t i = 0; i < run; ++i) chunk->cells[filled + i] = cell;
+            filled += run;
+        }
+        if (occupied == 0) return false;
+        chunk->occupied = occupied;
+        chunk->anchors = anchors;
+        chunk->hasCharge = hasCharge;
+        loaded.emplace(key, std::move(chunk));
+    }
+    if (!in.ok() || in.remaining() != 0) return false;
+
+    m_frame = frame;
+    m_rng = rng;
+    m_time = time;
+    setSpeed(speed);
+    m_introTime = introTime;
+    m_viewX = viewX;
+    m_viewY = viewY;
+    m_viewZoom = viewZoom;
+    m_brush = brush;
+    m_material = Material(materialRaw);
+    m_intro = (flags & 1u) != 0;
+    m_fuseLit = (flags & 2u) != 0;
+    m_lettersLit = lettersLit;
+    m_letterCount = letterCount;
+    m_lavaX = lavaX;
+    m_lavaY = lavaY;
+    m_fuseX = fuseX;
+    m_fuseY = fuseY;
+    m_stageLeft = stageLeft;
+    m_stageTop = stageTop;
+    m_stageRight = stageRight;
+    m_stageBottom = stageBottom;
+    std::copy(std::begin(letters), std::end(letters), std::begin(m_letters));
+    m_chunks = std::move(loaded);
+    m_sink = {};
+    return true;
+}
+
+bool ParticleSimulator::saveToFile(const std::string& path) const {
+    const std::vector<uint8_t> bytes = saveState();
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) return false;
+    file.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    file.flush();
+    return file.good();
+}
+
+bool ParticleSimulator::loadFromFile(const std::string& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) return false;
+    const std::streamoff size = file.tellg();
+    if (size < 16 || size > std::streamoff(kMaxSaveBytes)) return false;
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    file.seekg(0, std::ios::beg);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), size)) return false;
+    return loadState(bytes);
 }

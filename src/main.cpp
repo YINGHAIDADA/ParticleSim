@@ -11,11 +11,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "Hud.h"
 #include "ParticleSim.h"
@@ -118,8 +122,20 @@ public:
         m_HandCursor.reset(SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER));
         applyCursor();
 
+#ifdef __EMSCRIPTEN__
+        m_SavePath = "particlesim_quick.psim";
+#else
+        char* prefPath = SDL_GetPrefPath("ParticleSim", "ParticleSim");
+        if (prefPath != nullptr) {
+            m_SavePath = std::string(prefPath) + "quick.psim";
+            SDL_free(prefPath);
+        } else {
+            m_SavePath = "particlesim_quick.psim";
+        }
+#endif
+
         SPDLOG_INFO(
-            "左键绘制，右键擦除，上方工具栏切换画笔、手型和形状，H 手型，B 画笔，S 形状，R 重置视角，1-0 切换材料，P 植物，M 金属，E 电弧，滚轮或 [ ] 调整笔刷，空格暂停，C 清空"
+            "左键绘制，右键擦除，H 手型，B 画笔，S 形状，R 重置视角，1-0/P/M/E 切换材料，空格暂停，N 单步，,/. 调速，F3 性能面板，F5/F9 快速存读档，Ctrl+Z/Ctrl+Y 撤销重做，C 清空"
         );
         refreshTitle(0.f, true);
         m_LastFrame = std::chrono::steady_clock::now();
@@ -147,14 +163,25 @@ public:
 #ifdef __EMSCRIPTEN__
         if (!webCanvasFocused()) cancelGesture();
 #endif
-        m_Simulation->update(deltaTime);
+        const bool stepped = m_Simulation->update(deltaTime);
         int simX = 0;
         int simY = 0;
         if (m_Tool == CanvasTool::Brush && m_Painting && simPixel(m_PointerX, m_PointerY, simX, simY)) {
             m_Simulation->paint(simX, simY, m_Simulation->brushRadius(), brushMaterial());
+            m_SceneDirty = true;
         }
+        const float previousViewX = m_Simulation->viewX();
+        const float previousViewY = m_Simulation->viewY();
+        const float previousViewZoom = m_Simulation->viewZoom();
         m_Simulation->setView(m_CamX, m_CamY, m_Zoom);
-        m_Simulation->publish();
+        const bool viewChanged = previousViewX != m_Simulation->viewX() ||
+            previousViewY != m_Simulation->viewY() ||
+            previousViewZoom != m_Simulation->viewZoom();
+        if (stepped || viewChanged || m_SceneDirty || m_Shaping || m_WasShaping) {
+            m_Simulation->publish();
+            m_SceneDirty = false;
+        }
+        m_WasShaping = m_Shaping;
         if (m_Shaping) {
             uint8_t previewR = 180;
             uint8_t previewG = 80;
@@ -188,7 +215,8 @@ public:
             m_Zoom,
             m_Tool,
             m_Form,
-            m_Style
+            m_Style,
+            m_ShowPerf
         );
         m_Render->draw({m_Simulation->pixels(), m_Simulation->pixelBytes()}, hudWidth(), toolbarHeight());
         refreshTitle(deltaTime, false);
@@ -235,9 +263,109 @@ private:
     float m_TitleTime = 0.f;
     int m_TitleFrames = 0;
     float m_Fps = 0.f;
+    bool m_SceneDirty = true;
+    bool m_WasShaping = false;
+    bool m_ShowPerf = false;
+    std::string m_Notice;
+    std::string m_SavePath;
+    std::vector<std::vector<uint8_t>> m_Undo;
+    std::vector<std::vector<uint8_t>> m_Redo;
+    static constexpr size_t kHistoryLimit = 32;
 
     Material brushMaterial() const {
         return m_Erasing ? Material::Empty : m_Simulation->material();
+    }
+
+    void setNotice(const char* text) {
+        m_Notice = text != nullptr ? text : "";
+        refreshTitle(0.f, true);
+    }
+
+    void pruneUndo() {
+        while (m_Undo.size() > kHistoryLimit) m_Undo.erase(m_Undo.begin());
+    }
+
+    void pushUndoSnapshot(std::vector<uint8_t>&& snapshot) {
+        m_Undo.push_back(std::move(snapshot));
+        pruneUndo();
+        m_Redo.clear();
+    }
+
+    void beginAction() {
+        pushUndoSnapshot(m_Simulation->saveState());
+    }
+
+    void syncAfterRestore() {
+        cancelGesture();
+        m_CamX = m_Simulation->viewX();
+        m_CamY = m_Simulation->viewY();
+        m_Zoom = m_Simulation->viewZoom();
+        m_SceneDirty = true;
+    }
+
+    void undo() {
+        if (m_Undo.empty()) {
+            setNotice("undo empty");
+            return;
+        }
+        cancelGesture();
+        std::vector<uint8_t> current = m_Simulation->saveState();
+        std::vector<uint8_t> previous = std::move(m_Undo.back());
+        m_Undo.pop_back();
+        if (!m_Simulation->loadState(previous)) {
+            SPDLOG_ERROR("undo snapshot rejected");
+            m_Undo.push_back(std::move(previous));
+            setNotice("undo failed");
+            return;
+        }
+        m_Redo.push_back(std::move(current));
+        syncAfterRestore();
+        setNotice("undo");
+    }
+
+    void redo() {
+        if (m_Redo.empty()) {
+            setNotice("redo empty");
+            return;
+        }
+        cancelGesture();
+        std::vector<uint8_t> current = m_Simulation->saveState();
+        std::vector<uint8_t> next = std::move(m_Redo.back());
+        m_Redo.pop_back();
+        if (!m_Simulation->loadState(next)) {
+            SPDLOG_ERROR("redo snapshot rejected");
+            m_Redo.push_back(std::move(next));
+            setNotice("redo failed");
+            return;
+        }
+        m_Undo.push_back(std::move(current));
+        pruneUndo();
+        syncAfterRestore();
+        setNotice("redo");
+    }
+
+    void quickSave() {
+        if (m_Simulation->saveToFile(m_SavePath)) {
+            SPDLOG_INFO("quick save -> {}", m_SavePath);
+            setNotice("saved");
+        } else {
+            SPDLOG_ERROR("quick save failed: {}", m_SavePath);
+            setNotice("save failed");
+        }
+    }
+
+    void quickLoad() {
+        std::vector<uint8_t> current = m_Simulation->saveState();
+        if (!m_Simulation->loadFromFile(m_SavePath)) {
+            SPDLOG_WARN("quick load failed: {}", m_SavePath);
+            setNotice("load failed");
+            return;
+        }
+        cancelGesture();
+        pushUndoSnapshot(std::move(current));
+        syncAfterRestore();
+        SPDLOG_INFO("quick load <- {}", m_SavePath);
+        setNotice("loaded");
     }
 
     void cancelGesture() {
@@ -420,41 +548,33 @@ private:
         }
         if (!force) return;
 
-        char title[160];
+        char base[80];
         char zoomText[8];
+        char speedText[12];
         formatZoom(m_Zoom, zoomText, int(sizeof(zoomText)));
+        formatSpeed(m_Simulation->speed(), speedText, int(sizeof(speedText)));
         switch (m_Tool) {
         case CanvasTool::Hand:
             std::snprintf(
-                title,
-                sizeof(title),
-                "ParticleSim | hand | %s | %.0f fps%s",
-                zoomText,
-                m_Fps,
-                m_Simulation->running() ? "" : " | paused"
-            );
+                base, sizeof(base), "hand");
             break;
         case CanvasTool::Brush:
             std::snprintf(
-                title,
-                sizeof(title),
-                "ParticleSim | %s | brush %d | %.0f fps%s",
+                base,
+                sizeof(base),
+                "%s | brush %d",
                 materialName(m_Simulation->material()),
-                m_Simulation->brushRadius(),
-                m_Fps,
-                m_Simulation->running() ? "" : " | paused"
+                m_Simulation->brushRadius()
             );
             break;
         case CanvasTool::Shape:
             std::snprintf(
-                title,
-                sizeof(title),
-                "ParticleSim | shape %s %s | width %d | %.0f fps%s",
+                base,
+                sizeof(base),
+                "shape %s %s | width %d",
                 m_Form == ShapeForm::Circle ? "circle" : "rect",
                 m_Style == ShapeStyle::Stroke ? "stroke" : "fill",
-                m_Simulation->brushRadius(),
-                m_Fps,
-                m_Simulation->running() ? "" : " | paused"
+                m_Simulation->brushRadius()
             );
             break;
         default: {
@@ -462,6 +582,20 @@ private:
             throw std::logic_error("unhandled canvas tool " + std::to_string(int(unhandled)));
         }
         }
+        char notice[48] = "";
+        if (!m_Notice.empty()) std::snprintf(notice, sizeof(notice), " | %s", m_Notice.c_str());
+        char title[200];
+        std::snprintf(
+            title,
+            sizeof(title),
+            "ParticleSim | %s | %s | %s | %.0f FPS%s%s",
+            base,
+            zoomText,
+            speedText,
+            m_Fps,
+            m_Simulation->running() ? "" : " | PAUSED",
+            notice
+        );
         SDL_SetWindowTitle(m_Window.get(), title);
     }
 
@@ -486,6 +620,17 @@ private:
                 break;
             case SDL_EVENT_KEY_DOWN: {
                 if (event.key.repeat) break;
+                const bool ctrl = (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+                if (ctrl && event.key.key == SDLK_Z) {
+                    if ((event.key.mod & SDL_KMOD_SHIFT) != 0) redo();
+                    else undo();
+                    break;
+                }
+                if (ctrl && event.key.key == SDLK_Y) {
+                    redo();
+                    break;
+                }
+                if (ctrl) break;
                 if (const std::optional<Material> selected = materialFromKey(event.key.key)) {
                     m_Simulation->setMaterial(*selected);
                     refreshTitle(0.f, true);
@@ -499,8 +644,36 @@ private:
                     m_Simulation->setRunning(!m_Simulation->running());
                     refreshTitle(0.f, true);
                     break;
+                case SDLK_N:
+                    if (!m_Simulation->running()) {
+                        m_Simulation->stepOnce();
+                        m_SceneDirty = true;
+                    }
+                    break;
+                case SDLK_COMMA:
+                case SDLK_MINUS:
+                    m_Simulation->changeSpeed(-1);
+                    refreshTitle(0.f, true);
+                    break;
+                case SDLK_PERIOD:
+                case SDLK_EQUALS:
+                    m_Simulation->changeSpeed(1);
+                    refreshTitle(0.f, true);
+                    break;
+                case SDLK_F3:
+                    m_ShowPerf = !m_ShowPerf;
+                    m_SceneDirty = true;
+                    break;
+                case SDLK_F5:
+                    quickSave();
+                    break;
+                case SDLK_F9:
+                    quickLoad();
+                    break;
                 case SDLK_C:
+                    beginAction();
                     m_Simulation->clear();
+                    m_SceneDirty = true;
                     break;
                 case SDLK_B:
                     setTool(CanvasTool::Brush);
@@ -572,6 +745,7 @@ private:
                     const ScreenPoint point = mapPointer(m_PointerX, m_PointerY);
                     if (!point.onCanvas) break;
                     if (event.button.button != SDL_BUTTON_LEFT && event.button.button != SDL_BUTTON_RIGHT) break;
+                    beginAction();
                     m_Shaping = true;
                     m_ShapeErase = event.button.button == SDL_BUTTON_RIGHT;
                     m_ShapeX0 = m_ShapeX1 = int(std::floor(point.worldX));
@@ -589,10 +763,18 @@ private:
                     }
                     break;
                 }
-                if (event.button.button == SDL_BUTTON_LEFT) m_LeftDown = true;
-                if (event.button.button == SDL_BUTTON_RIGHT) m_RightDown = true;
-                m_Erasing = m_RightDown;
-                m_Painting = m_LeftDown || m_RightDown;
+                {
+                    const bool wasPainting = m_Painting;
+                    if (event.button.button == SDL_BUTTON_LEFT) m_LeftDown = true;
+                    if (event.button.button == SDL_BUTTON_RIGHT) m_RightDown = true;
+                    m_Erasing = m_RightDown;
+                    m_Painting = m_LeftDown || m_RightDown;
+                    if (!wasPainting && m_Painting) {
+                        int paintX = 0;
+                        int paintY = 0;
+                        if (simPixel(m_PointerX, m_PointerY, paintX, paintY)) beginAction();
+                    }
+                }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_UP:
                 if (m_Shaping &&
@@ -609,6 +791,7 @@ private:
                         m_ShapeErase ? Material::Empty : m_Simulation->material()
                     );
                     m_Shaping = false;
+                    m_SceneDirty = true;
                 }
                 if (event.button.button == SDL_BUTTON_LEFT) {
                     m_LeftDown = false;

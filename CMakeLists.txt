@@ -13,11 +13,40 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BUILD_SHARED_LIBS "Build shared libraries" OFF)
 option(PARTICLESIM_USE_SYSTEM_DEPS "Prefer system-installed SDL3 and spdlog before FetchContent" OFF)
+option(PARTICLESIM_BUILD_TESTS "Build the headless simulation test suite (CTest)" ON)
+option(PARTICLESIM_BUILD_APP "Build the desktop / web application (OFF builds only the headless core and tests)" ON)
+
+# -----------------------------------------------------------------------------
+# Headless simulation core (no SDL / Vulkan / spdlog dependency)
+# -----------------------------------------------------------------------------
+add_library(particlesim_core STATIC src/ParticleSim.cpp src/Hud.cpp)
+target_include_directories(particlesim_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+# Keep symbols in Debug without leaving the simulation hot loop unoptimized.
+target_compile_options(particlesim_core PRIVATE
+    $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:Clang,AppleClang,GNU>>:-O2>
+    $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:MSVC>>:/O2>
+)
+
+if(PARTICLESIM_BUILD_TESTS AND NOT EMSCRIPTEN)
+    enable_testing()
+    add_executable(particlesim_tests tests/test_particlesim.cpp)
+    target_link_libraries(particlesim_tests PRIVATE particlesim_core)
+    target_compile_options(particlesim_tests PRIVATE
+        $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:Clang,AppleClang,GNU>>:-O2>
+        $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:MSVC>>:/O2>
+    )
+    add_test(NAME particlesim_tests COMMAND particlesim_tests)
+endif()
 
 if(APPLE)
     add_compile_definitions(_DARWIN_C_SOURCE _LIBCPP_DISABLE_AVAILABILITY)
     add_compile_options($<$<CXX_COMPILER_ID:Clang,AppleClang>:-fno-autolink>)
     set(CMAKE_MACOSX_RPATH ON)
+endif()
+
+if(NOT PARTICLESIM_BUILD_APP)
+    message(STATUS "PARTICLESIM_BUILD_APP=OFF: skipping SDL/spdlog FetchContent and Vulkan discovery")
+    return()
 endif()
 
 # -----------------------------------------------------------------------------
@@ -73,8 +102,8 @@ else()
     set(PARTICLESIM_SDL_TARGET SDL3::SDL3)
 endif()
 
-add_executable(${PROJECT_NAME} src/main.cpp src/ParticleSim.cpp src/Hud.cpp)
-target_link_libraries(${PROJECT_NAME} PRIVATE ${PARTICLESIM_SDL_TARGET} spdlog::spdlog)
+add_executable(${PROJECT_NAME} src/main.cpp)
+target_link_libraries(${PROJECT_NAME} PRIVATE particlesim_core ${PARTICLESIM_SDL_TARGET} spdlog::spdlog)
 
 # Keep symbols in Debug without leaving the simulation hot loop unoptimized.
 target_compile_options(${PROJECT_NAME} PRIVATE

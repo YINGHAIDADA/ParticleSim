@@ -27,6 +27,14 @@
 - **无限分块世界与高性能调度**
   - 世界按 `64×64` 区块按需分配（`std::unordered_map` 稀疏存储），开场以一圈正方形石框作为初始舞台并自动播放 `particleSim` 点火开场秀（点击鼠标立即接管）。
   - 内置**静止区块休眠**、**视口邻域外自动冻结**、**无支撑远端自由落体回收**与 `O(1)` 占用计数，CPU 开销只随视野内活跃反应规模变化。
+- **固定时间步长、变速与单步**
+  - 模拟时钟固定为 60Hz，采用累加器 + 每帧最多补 8 步 + 大帧钳制，低帧率下不再整体慢动作；支持 `0.25× / 0.5× / 1× / 2× / 4×` 五档速度与暂停时单步执行，方便逐帧调试机关。
+- **存档、读档与撤销重做**
+  - 版本化二进制快照（`PSIM` v1）：只为非空区块写入，区块内按 `Cell` 做 RLE 压缩，键按坐标排序保证字节级可复现；损坏/截断/非法版本会被拒绝且不破坏当前世界。
+  - `F5` 快速存档、`F9` 快速读档；每次落笔、形状提交、清空与读档前自动保存快照，支持 32 步撤销/重做（快照同时恢复 RNG 与模拟时钟）。
+- **无头测试与性能观测**
+  - 模拟内核拆为独立 `particlesim_core` 静态库（不依赖 SDL/Vulkan），内置 CTest 回归测试：固定时间步长、重力、火花烧结玻璃、玻璃遇冷水淬裂、岩浆汽化、存档往返与确定性、损坏输入拒绝、随机编辑下区块计数不变量。
+  - `F3` 显示 `STEP / PUB / CH / CELLS` 性能叠层；暂停且无输入时跳过整帧像素重算，`step()` 复用临时容器。
 - **桌面与网页后期管线、整数倍像素缩放**
   - Vulkan（桌面）和 WebGL2（网页）共用 CPU 像素缓冲，分别以输出宽高的 `1/8` 和 `1/16` 生成冷暖光照与泛光。火焰、岩浆发暖光，电弧、通电导线发冷光。
   - 支持 `1/5` 至 `16X` 整数倍像素对齐缩放（顶栏实时显示倍率），放大保持锐利正方形像素，缩小时整块采样不丢失单像素粒子。
@@ -133,6 +141,14 @@ cmake --build --preset win-release
 
 > **调试提示**：运行时设置环境变量 `PARTICLESIM_VALIDATION=1` 可开启 `VK_LAYER_KHRONOS_validation` 校验层输出。
 
+##### 无头测试（无需 SDL / Vulkan）
+```bash
+cmake -S . -B build-test -DPARTICLESIM_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-test --parallel
+ctest --test-dir build-test --output-on-failure
+```
+`-DPARTICLESIM_BUILD_APP=OFF` 会跳过第三方依赖拉取与 Vulkan 探测，只构建 `particlesim_core` 与测试程序。
+
 ---
 
 ## 操作与快捷键
@@ -149,7 +165,12 @@ cmake --build --preset win-release
 | **`1` – `0`** | 快速切换常用材料：`1` 沙、`2` 水、`3` 盐、`4` 木、`5` 火、`6` 火药、`7` 油、`8` 岩浆、`9` 酸、`0` 石头 |
 | **`P`** / **`M`** / **`E`** | 切换 **植物（Plant）** / **金属（Metal）** / **电弧（Spark）** |
 | **`Space`** | 暂停 / 继续物理模拟（暂停时仍可绘制、擦除与搭建结构） |
-| **`C`** | 清空整张画布 |
+| **`N`** | 暂停状态下单步推进一帧模拟 |
+| **`,` / `.`**（或 `-` / `=`） | 降低 / 提高模拟速度一档（`1/4×`、`1/2×`、`1×`、`2×`、`4×`） |
+| **`F3`** | 切换性能叠层（单步耗时、发布耗时、活跃/总区块、粒子数） |
+| **`F5`** / **`F9`** | 快速存档 / 快速读档（桌面版保存到 `SDL_GetPrefPath("ParticleSim","ParticleSim")/quick.psim`） |
+| **`Ctrl+Z`** / **`Ctrl+Y`**（或 `Ctrl+Shift+Z`） | 撤销 / 重做最近一次笔画、形状、清空或读档（最多 32 步） |
+| **`C`** | 清空整张画布（可撤销） |
 | **`Esc`** | 退出程序 |
 
 ---
@@ -157,11 +178,13 @@ cmake --build --preset win-release
 ## 材料与涌现玩法速览
 
 ### 面板可选材料
-- **粉末与固体**：`Sand`（沙）、`Salt`（盐）、`Gunpowder`（火药）、`Stone`（岩石）、`Metal`（金属导体）、`Wood`（木头）、`Plant`（植物）
+- **粉末与固体**：`Sand`（沙）、`Salt`（盐）、`Gunpowder`（火药）、`Stone`（岩石）、`Metal`（金属导体）、`Wood`（木头）、`Plant`（植物）、`Glass`（玻璃）
 - **液体**：`Water`（水）、`Oil`（油）、`Lava`（高密度岩浆）、`Acid`（强酸）
-- **气体与能量**：`Fire`（火焰）、`Ember`（余烬火星）、`Smoke`（烟雾）、`Steam`（水蒸气）、`Spark`（高压电弧）
+- **气体与能量**：`Fire`（火焰）、`Ember`（余烬火星）、`Smoke`（烟雾）、`Steam`（水蒸气）、`Spark`（高压电弧）、`Gas`（可燃电解气）
 
-### 隐藏合成材料（通过反应生成）
+> `Glass` 与 `Gas` 既可像其他材料一样直接从调色盘放置，也会通过下列反应自然生成。
+
+### 反应生成材料
 - **`Glass`（玻璃）**：`Sand` 经高温烘烤或被 `Spark` 闪电击中后烧结而成；耐酸耐高温，但遇冷淡水会淬裂碎回沙子，也会被爆炸震碎。
 - **`Gas`（可燃电解气）**：通电 `Metal` 电极插入纯水电解、或 `Acid` 腐蚀 `Metal` 时冒出的轻质气泡；在液体中迅速上浮，遇火、余烬或电弧跳火即发生连锁爆燃。
 
@@ -183,8 +206,11 @@ ParticleSim/
 │   ├── Hud.h/cpp         # CPU 位图字体、左侧调色盘、顶部工具栏、形状预览与像素对齐网格计算
 │   ├── logger.h          # spdlog 日志配置
 │   └── render/           # Vulkan / WebGL2 渲染后端与共用呈现接口
+├── tests/
+│   └── test_particlesim.cpp # 无头回归测试（CTest，无需 SDL/Vulkan）
 ├── web/shell.html        # Emscripten 网页入口模板
 ├── CMakeLists.txt        # 跨平台 CMake 构建定义（自动探测 Vulkan SDK 与着色器编译器）
 ├── CMakePresets.json     # macOS / Linux / Windows 标准构建预设
+├── ROADMAP.md            # 分阶段路线图与完成状态
 └── build.sh              # macOS / Linux 便捷构建与运行脚本
 ```

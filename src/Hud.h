@@ -28,6 +28,7 @@ float fitZoom(float zoom);
 bool canvasToWorld(const CanvasGrid& grid, int cx, int cy, int& worldX, int& worldY);
 void cameraForCell(const CanvasGrid& grid, int cx, int cy, int worldX, int worldY, float& centerX, float& centerY);
 void formatZoom(float zoom, char* text, int size);
+void formatSpeed(float speed, char* text, int size);
 std::optional<Material> hudMaterialAt(int x, int y);
 std::optional<ToolbarHit> toolbarAt(int x, int y, int width);
 bool shapeContains(int x, int y, int x0, int y0, int x1, int y1, ShapeForm form, ShapeStyle style, int stroke);
@@ -60,5 +61,6 @@ void drawHud(
     float zoom,
     CanvasTool tool,
     ShapeForm form,
-    ShapeStyle style
+    ShapeStyle style,
+    bool showPerf = false
 );

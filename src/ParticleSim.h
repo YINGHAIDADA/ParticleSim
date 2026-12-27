@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -39,7 +41,13 @@ class ParticleSimulator {
 public:
     ParticleSimulator(int width, int height);
 
-    void update(float deltaTime);
+    // Advances the fixed 1/60 s clock. Returns true when at least one simulation step ran.
+    bool update(float deltaTime);
+    // Runs exactly one fixed step, even while paused. Does not change the paused flag.
+    void stepOnce();
+    void setSpeed(float speed);
+    float speed() const { return m_speed; }
+    void changeSpeed(int direction);
     void paint(int x, int y, int radius, Material material);
     void paintShape(int x0, int y0, int x1, int y1, ShapeForm form, ShapeStyle style, int stroke, Material material);
     void clear();
@@ -63,6 +71,23 @@ public:
     int width() const { return m_width; }
     int height() const { return m_height; }
     size_t pixelBytes() const { return m_pixels.size(); }
+
+    uint32_t frame() const { return m_frame; }
+    Material materialAt(int x, int y) const { return peek(x, y).id; }
+    size_t countMaterial(Material material) const;
+    size_t chunkCount() const { return m_chunks.size(); }
+    size_t awakeChunkCount() const;
+    size_t cellCount() const;
+    double lastStepMs() const { return m_lastStepMs; }
+    double lastPublishMs() const { return m_lastPublishMs; }
+    // Debug helper: verifies chunk bookkeeping (occupancy, anchors, material ids, pixel buffer size).
+    bool checkInvariants(std::string* error = nullptr) const;
+
+    // Versioned binary snapshots. Only non-empty chunks are stored, RLE-compressed.
+    std::vector<uint8_t> saveState() const;
+    bool loadState(std::span<const uint8_t> bytes);
+    bool saveToFile(const std::string& path) const;
+    bool loadFromFile(const std::string& path);
 
 private:
     struct Cell {
@@ -179,6 +204,7 @@ private:
     int m_width = 0;
     int m_height = 0;
     int m_brush = 8;
+    float m_speed = 1.f;
     uint32_t m_frame = 0;
     uint32_t m_rng = 0xA341316Cu;
     float m_time = 0.f;
@@ -204,4 +230,9 @@ private:
     Cell m_sink{};
     std::unordered_map<ChunkKey, std::unique_ptr<Chunk>, ChunkKeyHash> m_chunks;
     std::vector<uint8_t> m_pixels;
+    std::vector<ChunkKey> m_keys;
+    std::vector<ChunkKey> m_halos;
+    std::vector<ChunkKey> m_doomed;
+    double m_lastStepMs = 0.0;
+    double m_lastPublishMs = 0.0;
 };
